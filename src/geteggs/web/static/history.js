@@ -46,11 +46,19 @@ function shiftMonth(monthStr, deltaMonths) {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`;
 }
 
+function formatRecordToolLabel(r) {
+  const base = providerDisplayName(r.provider_id, r.display_name);
+  if (r.account_name && !String(base).includes(r.account_name)) {
+    return `${base} · ${r.account_name}`;
+  }
+  return base;
+}
+
 function historyRowHtml(r) {
   return `
     <tr>
       <td>${escapeHtml(r.biz_date)}</td>
-      <td>${escapeHtml(r.display_name)}</td>
+      <td>${escapeHtml(formatRecordToolLabel(r))}</td>
       <td>${statusPill(r.status, { historical: true })}</td>
       <td>${escapeHtml(r.message)}</td>
     </tr>
@@ -129,8 +137,16 @@ function renderCalendar(monthStr, calItems) {
     let cls = "";
     let badge = "";
     if (item) {
-      cls = item.ok ? "ok" : "fail";
-      badge = item.ok ? "已签" : "异常";
+      if (item.ok) {
+        cls = "ok";
+        badge = "已签";
+      } else if (item.partial) {
+        cls = "warn";
+        badge = "部分";
+      } else {
+        cls = "fail";
+        badge = "异常";
+      }
     } else if (dateKey > todayKey) {
       cls = "future";
     }
@@ -157,6 +173,40 @@ function renderCalendar(monthStr, calItems) {
   grid.innerHTML = weekdays + cells;
 }
 
+let historyAccountOptionsKey = "";
+
+function syncHistoryAccountSelect() {
+  const accountSelect = $("#history-account");
+  if (!accountSelect) return;
+  const providerId = $("#history-provider")?.value || "";
+  const provider = appState.providers.find((p) => p.provider_id === providerId);
+  const accounts = provider?.accounts || [];
+  if (!providerId || !accounts.length) {
+    accountSelect.hidden = true;
+    accountSelect.value = "";
+    return;
+  }
+  const nextKey = `${providerId}\u0000` + accounts
+    .map((a) => `${a.account_id}\u0000${a.name}`)
+    .join("\u0001");
+  if (nextKey !== historyAccountOptionsKey) {
+    historyAccountOptionsKey = nextKey;
+    const current = accountSelect.value;
+    accountSelect.innerHTML =
+      `<option value="">全部账号</option>` +
+      accounts
+        .map(
+          (a) =>
+            `<option value="${escapeHtml(a.account_id)}">${escapeHtml(a.name)}</option>`
+        )
+        .join("");
+    accountSelect.value = accounts.some((a) => a.account_id === current)
+      ? current
+      : "";
+  }
+  accountSelect.hidden = false;
+}
+
 export async function loadHistory(
   reset = true,
   { keepSelectedDate = false, skipCalendarRender = false } = {}
@@ -167,8 +217,11 @@ export async function loadHistory(
   if (!monthInput.value) {
     monthInput.value = currentMonthLocal();
   }
+  syncHistoryAccountSelect();
   const month = monthInput.value;
   const provider = $("#history-provider")?.value || "";
+  const accountSelect = $("#history-account");
+  const accountId = accountSelect && !accountSelect.hidden ? accountSelect.value || "" : "";
   if (reset) {
     historyState.offset = 0;
     if (!keepSelectedDate) {
@@ -192,6 +245,7 @@ export async function loadHistory(
     offset: String(historyState.offset),
   });
   if (provider) params.set("provider_id", provider);
+  if (accountId) params.set("account_id", accountId);
   if (historyState.selectedDate) params.set("biz_date", historyState.selectedDate);
 
   try {
@@ -302,7 +356,7 @@ async function toggleRunDetail(runId, triggerBtn) {
         .map(
           (r) => `
             <tr>
-              <td>${escapeHtml(providerDisplayName(r.provider_id, r.display_name))}</td>
+              <td>${escapeHtml(formatRecordToolLabel(r))}</td>
               <td>${statusPill(r.status, { historical: true })}</td>
               <td>${r.duration_ms ?? 0} ms</td>
               <td>${escapeHtml(r.message)}</td>
@@ -476,7 +530,13 @@ export function initHistory() {
   $("#btn-refresh-audit")?.addEventListener("click", loadActiveAuditTab);
 
   $("#btn-load-more-history")?.addEventListener("click", () => loadHistory(false));
-  $("#history-provider")?.addEventListener("change", () => loadHistory(true));
+  $("#history-provider")?.addEventListener("change", () => {
+    const accountSelect = $("#history-account");
+    if (accountSelect) accountSelect.value = "";
+    syncHistoryAccountSelect();
+    loadHistory(true);
+  });
+  $("#history-account")?.addEventListener("change", () => loadHistory(true));
   $("#history-month")?.addEventListener("change", () => loadHistory(true));
   $("#btn-prev-month")?.addEventListener("click", () => {
     const input = $("#history-month");

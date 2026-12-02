@@ -1157,3 +1157,351 @@ def test_storage_get_settings_falls_back_on_unavailable_persisted_timezone(
         )
     loaded = storage.get_settings()
     assert loaded.timezone == "Asia/Shanghai"
+
+
+def test_storage_migrates_legacy_db_without_account_columns_and_supports_account_crud(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "legacy_accounts.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE provider_configs (
+            provider_id TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            earliest_time TEXT NOT NULL DEFAULT '00:00',
+            business_day_start TEXT NOT NULL DEFAULT '00:00',
+            jitter_minutes INTEGER NOT NULL DEFAULT 10,
+            extra_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE checkin_runs (
+            run_id TEXT PRIMARY KEY,
+            trigger_type TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            status TEXT NOT NULL
+        );
+        CREATE TABLE checkin_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            biz_date TEXT NOT NULL,
+            status TEXT NOT NULL,
+            message TEXT NOT NULL,
+            raw_error_type TEXT,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            dry_run INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO checkin_records (
+            run_id, provider_id, display_name, biz_date, status, message, created_at
+        ) VALUES ('r0', 'workbuddy', 'WorkBuddy', '2026-11-10', 'success', 'legacy ok', '2026-11-10T02:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    storage = Storage(db_path)
+    hist = storage.get_history(month="2026-11")
+    assert len(hist["records"]) == 1
+    assert hist["records"][0]["account_id"] == ""
+    assert hist["records"][0]["account_name"] == ""
+
+    acc1 = storage.create_provider_account("workbuddy", "主号")
+    acc2 = storage.create_provider_account("workbuddy", "小号")
+    assert len(storage.list_provider_accounts("workbuddy")) == 2
+    assert storage.find_provider_account("workbuddy", "小号").account_id == acc2.account_id
+    assert storage.get_enabled_account_counts(["workbuddy"]) == {"workbuddy": 2}
+
+    updated = storage.update_provider_account("workbuddy", acc2.account_id, enabled=False, name="备用号")
+    assert updated is not None and updated.enabled is False and updated.name == "备用号"
+    assert storage.get_enabled_account_counts(["workbuddy"]) == {"workbuddy": 1}
+
+    storage.save_checkin_result(
+        "r1",
+        CheckinResult(
+            provider_id="workbuddy",
+            account_id=acc1.account_id,
+            account_name=acc1.name,
+            display_name=f"WorkBuddy · {acc1.name}",
+            status=CheckinStatus.SUCCESS,
+            message="ok",
+            biz_date="2026-11-20",
+        ),
+    )
+    storage.save_checkin_result(
+        "r1",
+        CheckinResult(
+            provider_id="workbuddy",
+            account_id=acc2.account_id,
+            account_name="备用号",
+            display_name="WorkBuddy · 备用号",
+            status=CheckinStatus.AUTH_EXPIRED,
+            message="expired",
+            biz_date="2026-11-20",
+        ),
+    )
+    day_hist = storage.get_history(month="2026-11", biz_date="2026-11-20")
+    assert len(day_hist["records"]) == 2
+    cal_map = {c["biz_date"]: c for c in day_hist["calendar"]}
+    assert cal_map["2026-11-20"]["ok"] == 0
+    assert cal_map["2026-11-20"]["partial"] == 1
+
+    filtered = storage.get_history(month="2026-11", account_id=acc1.account_id)
+    assert len(filtered["records"]) == 1
+    assert filtered["records"][0]["account_id"] == acc1.account_id
+
+    # Deleting an account preserves historical checkin_records.
+    assert storage.delete_provider_account("workbuddy", acc1.account_id) is True
+    assert len(storage.get_history(month="2026-11", account_id=acc1.account_id)["records"]) == 1
+
+
+class MultiAccountFakeProvider(BaseProvider):
+    id = "workbuddy"
+    display_name = "WorkBuddy"
+    description = "Multi-account fake"
+    supports_browser_auth = True
+    supports_multi_account = True
+
+    def __init__(self, outcomes: dict[str, CheckinStatus], slow_id: Optional[str] = None) -> None:
+        self.outcomes = outcomes
+        self.slow_id = slow_id
+        self.calls: list[str] = []
+
+    def detect_client_exe(self, config: ProviderConfig) -> Optional[str]:
+        return None
+
+    async def doctor(self, config: ProviderConfig, *, account=None) -> DoctorResult:
+        return DoctorResult(
+            provider_id=self.id,
+            display_name=self.display_name,
+            client_installed=False,
+            auth_file_found=True,
+            auth_readable=True,
+            healthy=True,
+            message="ok",
+        )
+
+    async def checkin(
+        self,
+        config: ProviderConfig,
+        biz_date: str,
+        *,
+        dry_run: bool = False,
+        log: Optional[LogCallback] = None,
+        account=None,
+    ) -> CheckinResult:
+        aid = account.account_id if account else ""
+        self.calls.append(aid)
+        if self.slow_id and aid == self.slow_id:
+            await asyncio.sleep(5)
+        st = self.outcomes.get(aid, CheckinStatus.SUCCESS)
+        return CheckinResult(
+            provider_id=self.id,
+            display_name=f"WorkBuddy · {account.name}" if account else self.display_name,
+            account_id=aid,
+            account_name=account.name if account else "",
+            status=st,
+            message=f"{aid}:{st.value}",
+            biz_date=biz_date,
+            dry_run=dry_run,
+        )
+
+
+def test_runner_multi_account_sequential_missed_only_and_timeout_isolation(
+    tmp_path: Path,
+) -> None:
+    class CaptureNotifier(BaseNotifier):
+        channel_id = "cap"
+
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, str, str]] = []
+
+        def send(self, title: str, message: str, *, level: str = "info", **_kw):
+            self.sent.append((title, message, level))
+            return True, None
+
+    storage = Storage(tmp_path / "multi_runner.db")
+    storage.save_settings(GlobalSettings(jitter_minutes=0))
+    cfg = storage.get_provider_config("workbuddy")
+    cfg.extra["account_interval_seconds"] = 0
+    storage.save_provider_config(cfg)
+
+    a1 = storage.create_provider_account("workbuddy", "号一")
+    a2 = storage.create_provider_account("workbuddy", "号二")
+    a3 = storage.create_provider_account("workbuddy", "号三")
+    a_disabled = storage.create_provider_account("workbuddy", "停用号", enabled=False)
+
+    provider = MultiAccountFakeProvider(
+        {
+            a1.account_id: CheckinStatus.SUCCESS,
+            a2.account_id: CheckinStatus.ALREADY_DONE,
+            a3.account_id: CheckinStatus.AUTH_EXPIRED,
+        }
+    )
+    notifier = CaptureNotifier()
+    runner = CheckinRunner(
+        storage=storage,
+        notifier=notifier,
+        lock_path=tmp_path / "run.lock",
+        provider_timeout_seconds=0.3,
+    )
+
+    summary = asyncio.run(
+        runner.run(
+            trigger_type=TriggerType.MANUAL_CLI,
+            missed_only=True,
+            providers_override=[provider],
+        )
+    )
+    assert provider.calls == [a1.account_id, a2.account_id, a3.account_id]
+    assert a_disabled.account_id not in provider.calls
+    assert [r.status for r in summary.results] == [
+        CheckinStatus.SUCCESS,
+        CheckinStatus.ALREADY_DONE,
+        CheckinStatus.AUTH_EXPIRED,
+    ]
+    assert [r.account_id for r in summary.results] == [
+        a1.account_id,
+        a2.account_id,
+        a3.account_id,
+    ]
+    # Second run with missed_only skips a1 and a2 via per-account ledger cache, retries a3!
+    provider.calls.clear()
+    provider.outcomes[a3.account_id] = CheckinStatus.SUCCESS
+    summary2 = asyncio.run(
+        runner.run(
+            trigger_type=TriggerType.SCHEDULED,
+            missed_only=True,
+            apply_jitter=True,
+            providers_override=[provider],
+        )
+    )
+    assert provider.calls == [a3.account_id]
+    assert [r.status for r in summary2.results] == [
+        CheckinStatus.ALREADY_DONE,
+        CheckinStatus.ALREADY_DONE,
+        CheckinStatus.SUCCESS,
+    ]
+
+    # Timeout isolation: slow a1 does not stop a2 from running.
+    a4 = storage.create_provider_account("workbuddy", "号四")
+    slow_provider = MultiAccountFakeProvider(
+        {a4.account_id: CheckinStatus.SUCCESS}, slow_id=a3.account_id
+    )
+    summary3 = asyncio.run(
+        runner.run(
+            trigger_type=TriggerType.MANUAL_CLI,
+            missed_only=False,
+            account_ids=[a3.account_id, a4.account_id],
+            providers_override=[slow_provider],
+        )
+    )
+    assert [r.status for r in summary3.results] == [
+        CheckinStatus.FAILED,
+        CheckinStatus.SUCCESS,
+    ]
+    assert summary3.results[0].raw_error_type == "ProviderTimeout"
+
+
+def test_estimate_task_timeout_scales_with_account_counts() -> None:
+    settings = GlobalSettings(jitter_minutes=15)
+    configs = [ProviderConfig(provider_id="workbuddy", enabled=True)]
+    single_timeout = CheckinRunner.estimate_task_timeout_minutes(settings, configs)
+    multi_timeout = CheckinRunner.estimate_task_timeout_minutes(
+        settings, configs, account_counts={"workbuddy": 10}
+    )
+    assert multi_timeout > single_timeout
+    assert multi_timeout == 15 + (10 * 2 + 5)
+
+
+def test_storage_rejects_duplicate_account_names_in_same_provider(tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "dup_names.db")
+    a1 = storage.create_provider_account("workbuddy", "主号")
+    a2 = storage.create_provider_account("workbuddy", "小号")
+
+    with pytest.raises(ValueError, match="同名账号"):
+        storage.create_provider_account("workbuddy", " 主号 ")
+
+    with pytest.raises(ValueError, match="同名账号"):
+        storage.update_provider_account("workbuddy", a2.account_id, name="主号")
+
+    # Updating the same account without renaming works cleanly.
+    kept = storage.update_provider_account("workbuddy", a1.account_id, name="主号", enabled=False)
+    assert kept is not None and kept.enabled is False
+
+
+def test_runner_jitter_mode_enforces_post_finish_account_interval_without_lock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    storage = Storage(tmp_path / "jitter_gap.db")
+    storage.save_settings(GlobalSettings(jitter_minutes=0))
+    cfg = storage.get_provider_config("workbuddy")
+    cfg.extra["account_interval_seconds"] = 3
+    storage.save_provider_config(cfg)
+
+    a1 = storage.create_provider_account("workbuddy", "号一")
+    a2 = storage.create_provider_account("workbuddy", "号二")
+
+    timeline: list[tuple[str, float]] = []
+    lock_held_during_gap: list[bool] = []
+    lock_path = tmp_path / "run.lock"
+
+    import time
+    from geteggs.core.lock import is_lock_busy
+
+    real_sleep = asyncio.sleep
+    sleep_calls: list[float] = []
+
+    class TimedMultiProvider(BaseProvider):
+        id = "workbuddy"
+        display_name = "WorkBuddy"
+        description = "Timed fake"
+        supports_multi_account = True
+
+        def detect_client_exe(self, config: ProviderConfig) -> Optional[str]:
+            return None
+
+        async def doctor(self, config: ProviderConfig, *, account=None) -> DoctorResult:
+            raise AssertionError("not used")
+
+        async def checkin(self, config, biz_date, *, dry_run=False, log=None, account=None):
+            aid = account.account_id
+            timeline.append((f"start:{aid}", time.monotonic()))
+            if aid == a1.account_id:
+                await real_sleep(0.25)
+            timeline.append((f"end:{aid}", time.monotonic()))
+            return CheckinResult(
+                provider_id="workbuddy",
+                display_name=f"WorkBuddy · {account.name}",
+                account_id=aid,
+                account_name=account.name,
+                status=CheckinStatus.SUCCESS,
+                message="ok",
+                biz_date=biz_date,
+            )
+
+    async def spy_sleep(delay: float, *args, **kwargs):
+        sleep_calls.append(delay)
+        lock_held_during_gap.append(is_lock_busy(lock_path))
+        await real_sleep(min(delay, 0.2))
+
+    monkeypatch.setattr(CheckinRunner, "_resolve_account_interval_seconds", staticmethod(lambda _c: 0.25))
+    monkeypatch.setattr("geteggs.core.runner.asyncio.sleep", spy_sleep)
+
+    runner = CheckinRunner(storage=storage, lock_path=lock_path)
+    summary = asyncio.run(
+        runner.run(
+            trigger_type=TriggerType.SCHEDULED,
+            apply_jitter=True,
+            notify=False,
+            providers_override=[TimedMultiProvider()],
+        )
+    )
+    assert [r.account_id for r in summary.results] == [a1.account_id, a2.account_id]
+    # Account 1 took 0.25s, yet account 2 STILL waited ~0.25s after account 1 finished, without holding lock.
+    assert any(d >= 0.20 for d in sleep_calls)
+    assert lock_held_during_gap and all(held is False for held in lock_held_during_gap)

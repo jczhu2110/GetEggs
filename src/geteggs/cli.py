@@ -24,14 +24,18 @@ from geteggs.core.config import (
     get_lock_path,
     get_ui_lock_path,
     get_ui_state_path,
+    get_workbuddy_account_state_path,
     today_biz_date,
+    validate_provider_base_url,
 )
 from geteggs.core.lock import RunLockBusyError, acquire_run_lock
-from geteggs.core.models import LogEvent, TriggerType, utc_now_iso
+from geteggs.core.models import LogEvent, ProviderAccount, TriggerType, utc_now_iso
 from geteggs.core.runner import CheckinRunner
 from geteggs.core.storage import Storage
 from geteggs.notifiers.windows_toast import WindowsToastNotifier
+from geteggs.providers.base import mask_secret
 from geteggs.providers.registry import get_provider, list_providers
+from geteggs.providers.workbuddy_browser import hash_uid, parse_storage_state
 from geteggs.scheduler.windows import (
     get_schedule_status,
     install_schedule,
@@ -41,11 +45,13 @@ from geteggs.web.app import create_app
 
 app = typer.Typer(
     name="geteggs",
-    help="Local-first AI Agent 自动签到管理工具",
+    help="Local-First AI Agent 自动签到管理工具",
     no_args_is_help=True,
 )
 schedule_app = typer.Typer(help="管理 Windows 系统定时计划任务")
+accounts_app = typer.Typer(help="管理多账号列表（如 WorkBuddy）")
 app.add_typer(schedule_app, name="schedule")
+app.add_typer(accounts_app, name="accounts")
 
 console = Console()
 
@@ -97,6 +103,12 @@ def doctor(
         res_list = []
         for p in targets:
             cfg = storage.get_provider_config(p.id)
+            if getattr(p, "supports_multi_account", False):
+                accounts = storage.list_provider_accounts(p.id)
+                if accounts:
+                    for acc in accounts:
+                        res_list.append(await p.doctor(cfg, account=acc))
+                    continue
             res_list.append(await p.doctor(cfg))
         return res_list
 
@@ -129,6 +141,23 @@ def status() -> None:
     for p in list_providers():
         cfg = storage.get_provider_config(p.id)
         provider_biz_date = p.business_date(cfg, settings.timezone)
+        if getattr(p, "supports_multi_account", False):
+            accounts = storage.list_provider_accounts(p.id)
+            if accounts:
+                for acc in accounts:
+                    today_rec = storage.get_today_summary(
+                        p.id, provider_biz_date, account_id=acc.account_id
+                    )
+                    latest = storage.get_latest_record(
+                        p.id, account_id=acc.account_id
+                    )
+                    table.add_row(
+                        f"{p.display_name} · {acc.name}",
+                        "是" if (cfg.enabled and acc.enabled) else "否",
+                        today_rec["status"] if today_rec else "pending",
+                        (today_rec or latest or {}).get("message", "尚无记录"),
+                    )
+                continue
         today_rec = storage.get_today_summary(p.id, provider_biz_date)
         latest = storage.get_latest_record(p.id)
         table.add_row(
@@ -168,6 +197,7 @@ def maintenance(
 @app.command()
 def run(
     provider: Optional[str] = typer.Option(None, "--provider", "-p", help="仅执行指定插件 ID"),
+    account: Optional[str] = typer.Option(None, "--account", "-a", help="仅执行指定账号 ID 或名称（如 WorkBuddy 账号）"),
     scheduled: bool = typer.Option(False, "--scheduled", help="标记本次为计划任务触发"),
     missed_only: bool = typer.Option(False, "--missed-only", help="跳过本业务日已有成功记录的工具"),
     jitter: bool = typer.Option(False, "--jitter", help="执行前启用随机延迟抖动（适合定时任务）"),
@@ -183,6 +213,25 @@ def run(
     else:
         trigger = TriggerType.MANUAL_CLI
 
+    target_provider_ids: Optional[list[str]] = [provider] if provider else None
+    target_account_ids: Optional[list[str]] = None
+    if account:
+        target_pid = provider or "workbuddy"
+        try:
+            p = get_provider(target_pid)
+        except KeyError as exc:
+            console.print(f"[red]{rich_escape(str(exc.args[0] if exc.args else exc))}[/red]")
+            raise typer.Exit(code=1)
+        if not getattr(p, "supports_multi_account", False):
+            console.print(f"[yellow]{p.display_name} 暂不支持按账号执行。[/yellow]")
+            raise typer.Exit(code=1)
+        acc = Storage().find_provider_account(target_pid, account)
+        if not acc:
+            console.print(f"[red]未找到 {p.display_name} 账号：{rich_escape(account)}[/red]")
+            raise typer.Exit(code=1)
+        target_provider_ids = [target_pid]
+        target_account_ids = [acc.account_id]
+
     hidden_scheduled = scheduled and os.environ.get("GETEGGS_HIDDEN") == "1"
 
     def _print_event(ev: LogEvent) -> None:
@@ -195,7 +244,8 @@ def run(
     try:
         summary = asyncio.run(
             runner.run(
-                provider_ids=[provider] if provider else None,
+                provider_ids=target_provider_ids,
+                account_ids=target_account_ids,
                 trigger_type=trigger,
                 missed_only=missed_only,
                 apply_jitter=jitter,
@@ -216,11 +266,40 @@ def run(
         raise typer.Exit(code=1)
 
 
+def _sync_workbuddy_account_meta(
+    storage: Storage, provider_id: str, account: ProviderAccount
+) -> Optional[str]:
+    if provider_id != "workbuddy":
+        return None
+    parsed = parse_storage_state(get_workbuddy_account_state_path(account.account_id))
+    uid = (parsed or {}).get("uid")
+    label = mask_secret(uid)
+    uid_h = hash_uid(uid)
+    dup_name: Optional[str] = None
+    if uid_h:
+        for other in storage.list_provider_accounts(provider_id):
+            if other.account_id != account.account_id and other.uid_hash == uid_h:
+                dup_name = other.name
+                break
+    storage.update_provider_account(
+        provider_id,
+        account.account_id,
+        account_label=label,
+        uid_hash=uid_h,
+    )
+    return dup_name
+
+
 @app.command()
 def auth(
     provider: str = typer.Argument("workbuddy", help="需要打开受控浏览器完成登录授权的插件 ID"),
+    account: Optional[str] = typer.Option(None, "--account", "-a", help="指定已有账号 ID 或名称进行授权"),
+    name: Optional[str] = typer.Option(None, "--name", "-n", help="创建新账号并立即打开浏览器授权"),
 ) -> None:
     """打开 Edge 受控浏览器完成一次网页登录授权，保存本地会话供后续静默签到使用。"""
+    if account and name:
+        console.print("[red]--account 与 --name 不能同时指定。[/red]")
+        raise typer.Exit(code=1)
     try:
         p = get_provider(provider)
     except KeyError as exc:
@@ -232,6 +311,43 @@ def auth(
 
     storage = Storage()
     cfg = storage.get_provider_config(p.id)
+    target_acc: Optional[ProviderAccount] = None
+    if account or name:
+        if not getattr(p, "supports_multi_account", False):
+            console.print(f"[yellow]{p.display_name} 暂不支持多账号授权。[/yellow]")
+            raise typer.Exit(code=1)
+        if name:
+            try:
+                target_acc = storage.create_provider_account(p.id, name)
+            except ValueError as exc:
+                console.print(f"[red]{rich_escape(str(exc))}[/red]")
+                raise typer.Exit(code=1)
+        else:
+            target_acc = storage.find_provider_account(p.id, account or "")
+            if not target_acc:
+                console.print(f"[red]未找到账号：{rich_escape(account or '')}[/red]")
+                raise typer.Exit(code=1)
+
+    if target_acc is not None:
+        console.print(
+            f"[cyan]正在打开 Microsoft Edge 为 {p.display_name} 账号「{rich_escape(target_acc.name)}」授权，请在弹出的窗口中完成登录...[/cyan]"
+        )
+        ok, msg = asyncio.run(p.authorize_browser(cfg, account=target_acc))
+        if ok:
+            dup_name = _sync_workbuddy_account_meta(storage, p.id, target_acc)
+            console.print(f"[green]{rich_escape(msg)}[/green]")
+            if dup_name:
+                console.print(
+                    f"[yellow]注意：检测到该账号 UID 与「{rich_escape(dup_name)}」相同，请确认未重复绑定同一账号。[/yellow]"
+                )
+        else:
+            console.print(f"[red]{rich_escape(msg)}[/red]")
+            console.print(
+                f"[yellow]可使用 `geteggs auth {p.id} --account {target_acc.account_id}` 重试授权。[/yellow]"
+            )
+            raise typer.Exit(code=1)
+        return
+
     console.print(f"[cyan]正在打开 Microsoft Edge 进行 {p.display_name} 登录授权，请在弹出的窗口中完成登录...[/cyan]")
     ok, msg = asyncio.run(p.authorize_browser(cfg))
     if ok:
@@ -445,9 +561,12 @@ def schedule_install_cmd(
                 raise typer.Exit(1)
             storage.save_settings(settings)
         configs = [storage.get_provider_config(p.id) for p in list_providers()]
+        account_counts = storage.get_enabled_account_counts(
+            [p.id for p in list_providers()]
+        )
         working_dir = None
         timeout_minutes = CheckinRunner.estimate_task_timeout_minutes(
-            settings, configs
+            settings, configs, account_counts=account_counts
         )
         target_user = None
 
@@ -509,6 +628,180 @@ def schedule_uninstall_cmd(
     else:
         console.print(f"[red]{msg}[/red]")
         raise typer.Exit(code=1)
+
+
+def _resolve_multi_provider(provider_id: str):
+    try:
+        p = get_provider(provider_id)
+    except KeyError as exc:
+        console.print(f"[red]{rich_escape(str(exc.args[0] if exc.args else exc))}[/red]")
+        raise typer.Exit(code=1)
+    if not getattr(p, "supports_multi_account", False):
+        console.print(f"[yellow]{p.display_name} 暂不支持多账号管理。[/yellow]")
+        raise typer.Exit(code=1)
+    return p
+
+
+@accounts_app.command("list")
+def accounts_list_cmd(
+    provider: str = typer.Option("workbuddy", "--provider", "-p", help="插件 ID"),
+) -> None:
+    """列出已配置的账号。"""
+    p = _resolve_multi_provider(provider)
+    storage = Storage()
+    accounts = storage.list_provider_accounts(p.id)
+    if not accounts:
+        console.print(f"[dim]{p.display_name} 尚未配置多账号列表（当前处于单账号模式）。[/dim]")
+        return
+    table = Table(title=f"{p.display_name} 账号列表")
+    table.add_column("ID", style="bold")
+    table.add_column("名称")
+    table.add_column("启用")
+    table.add_column("账号标识")
+    table.add_column("会话状态")
+    for acc in accounts:
+        has_sess = (
+            parse_storage_state(get_workbuddy_account_state_path(acc.account_id))
+            is not None
+            if p.id == "workbuddy"
+            else False
+        )
+        table.add_row(
+            acc.account_id,
+            acc.name,
+            "是" if acc.enabled else "否",
+            acc.account_label or "-",
+            "[green]已授权[/green]" if has_sess else "[yellow]待授权[/yellow]",
+        )
+    console.print(table)
+
+
+@accounts_app.command("add")
+def accounts_add_cmd(
+    name: str = typer.Argument(..., help="账号备注名"),
+    provider: str = typer.Option("workbuddy", "--provider", "-p", help="插件 ID"),
+    base_url: Optional[str] = typer.Option(None, "--base-url", help="可选自定义门户域名"),
+    disabled: bool = typer.Option(False, "--disabled", help="添加后暂不启用自动签到"),
+    do_auth: bool = typer.Option(False, "--auth", help="添加后立即打开浏览器完成登录授权"),
+) -> None:
+    """新增一个账号。"""
+    p = _resolve_multi_provider(provider)
+    cleaned_url: Optional[str] = None
+    if base_url and base_url.strip():
+        try:
+            cleaned_url = validate_provider_base_url(p.id, base_url)
+        except ValueError as exc:
+            console.print(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(code=1)
+    storage = Storage()
+    try:
+        acc = storage.create_provider_account(
+            p.id, name, enabled=not disabled, base_url=cleaned_url
+        )
+    except ValueError as exc:
+        console.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"[green]已添加账号「{rich_escape(acc.name)}」（ID: {acc.account_id}）。[/green]")
+    if do_auth:
+        cfg = storage.get_provider_config(p.id)
+        ok, msg = asyncio.run(p.authorize_browser(cfg, account=acc))
+        if ok:
+            dup_name = _sync_workbuddy_account_meta(storage, p.id, acc)
+            console.print(f"[green]{rich_escape(msg)}[/green]")
+            if dup_name:
+                console.print(
+                    f"[yellow]注意：检测到该账号 UID 与「{rich_escape(dup_name)}」相同。[/yellow]"
+                )
+        else:
+            console.print(f"[red]{rich_escape(msg)}[/red]")
+            raise typer.Exit(code=1)
+
+
+@accounts_app.command("remove")
+def accounts_remove_cmd(
+    account: str = typer.Argument(..., help="账号 ID 或名称"),
+    provider: str = typer.Option("workbuddy", "--provider", "-p", help="插件 ID"),
+) -> None:
+    """删除指定账号及其隔离会话文件（保留历史流水）。"""
+    p = _resolve_multi_provider(provider)
+    storage = Storage()
+    target = storage.find_provider_account(p.id, account)
+    if not target:
+        console.print(f"[red]未找到账号：{rich_escape(account)}[/red]")
+        raise typer.Exit(code=1)
+    try:
+        with acquire_run_lock(get_lock_path()):
+            storage.delete_provider_account(p.id, target.account_id)
+            if p.id == "workbuddy":
+                get_workbuddy_account_state_path(target.account_id).unlink(missing_ok=True)
+    except RunLockBusyError:
+        console.print("[yellow]已有签到任务在运行，请稍后再删除账号。[/yellow]")
+        raise typer.Exit(code=2)
+    console.print(f"[green]已删除账号「{rich_escape(target.name)}」（{target.account_id}）。[/green]")
+
+
+@accounts_app.command("enable")
+def accounts_enable_cmd(
+    account: str = typer.Argument(..., help="账号 ID 或名称"),
+    provider: str = typer.Option("workbuddy", "--provider", "-p", help="插件 ID"),
+) -> None:
+    """启用指定账号的自动签到。"""
+    p = _resolve_multi_provider(provider)
+    storage = Storage()
+    target = storage.find_provider_account(p.id, account)
+    if not target:
+        console.print(f"[red]未找到账号：{rich_escape(account)}[/red]")
+        raise typer.Exit(code=1)
+    storage.update_provider_account(p.id, target.account_id, enabled=True)
+    console.print(f"[green]已启用账号「{rich_escape(target.name)}」。[/green]")
+
+
+@accounts_app.command("disable")
+def accounts_disable_cmd(
+    account: str = typer.Argument(..., help="账号 ID 或名称"),
+    provider: str = typer.Option("workbuddy", "--provider", "-p", help="插件 ID"),
+) -> None:
+    """停用指定账号的自动签到。"""
+    p = _resolve_multi_provider(provider)
+    storage = Storage()
+    target = storage.find_provider_account(p.id, account)
+    if not target:
+        console.print(f"[red]未找到账号：{rich_escape(account)}[/red]")
+        raise typer.Exit(code=1)
+    storage.update_provider_account(p.id, target.account_id, enabled=False)
+    console.print(f"[yellow]已停用账号「{rich_escape(target.name)}」。[/yellow]")
+
+
+@accounts_app.command("import-legacy")
+def accounts_import_legacy_cmd(
+    provider: str = typer.Option("workbuddy", "--provider", "-p", help="插件 ID"),
+    name: str = typer.Option("默认账号", "--name", "-n", help="导入后的账号名称"),
+) -> None:
+    """将旧版单账号浏览器会话导入为多账号列表中的账号。"""
+    p = _resolve_multi_provider(provider)
+    if not hasattr(p, "import_legacy_browser_state"):
+        console.print(f"[yellow]{p.display_name} 不支持导入旧版会话。[/yellow]")
+        raise typer.Exit(code=1)
+    storage = Storage()
+    cfg = storage.get_provider_config(p.id)
+    try:
+        acc = storage.create_provider_account(p.id, name)
+    except ValueError as exc:
+        console.print(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(code=1)
+    ok, msg, parsed = p.import_legacy_browser_state(cfg, acc.account_id)
+    if not ok:
+        storage.delete_provider_account(p.id, acc.account_id)
+        console.print(f"[red]{rich_escape(msg)}[/red]")
+        raise typer.Exit(code=1)
+    uid = (parsed or {}).get("uid")
+    storage.update_provider_account(
+        p.id,
+        acc.account_id,
+        account_label=mask_secret(uid),
+        uid_hash=hash_uid(uid),
+    )
+    console.print(f"[green]已导入为账号「{rich_escape(acc.name)}」（{acc.account_id}）。[/green]")
 
 
 def main() -> None:

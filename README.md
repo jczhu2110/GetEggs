@@ -4,7 +4,7 @@ Local-First 的 AI Agent 工具每日自动签到助手（Python 核心引擎 + 
 
 当前覆盖：
 
-- **WorkBuddy**：读取桌面端登录态或受控浏览器会话，只读体检、状态预检与每日签到；签到接口 404/5xx 时安全中止，不误提交。
+- **WorkBuddy**：读取桌面端登录态或受控浏览器会话，只读体检、状态预检与每日签到；支持维护多账号列表并按账号隔离会话，实现定时/一键依次自动签到；签到接口 404/5xx 时安全中止，不误提交。
 - **Qoder CN**：使用 PAT 兑换短期访问令牌，查询每日活动并完成签到（预检时只读，不提交）；每日活动以 **10:00 为界**，Qoder 的业务日固定为 `10:00`。
 - **Trae 国内版（Trae CN）**：只读读取本地 Trae CN / Trae SOLO CN 客户端加密登录态与真实设备号，调用官方客户端同款接口完成每日签到；按自然日 `00:00` 重置，一台设备每天只能签一个账号。
 
@@ -101,7 +101,7 @@ uv run pytest
 ## 数据存储与安全说明
 
 - 所有签到流水、运行批次、通知审计与设置均存储在本地 `%LOCALAPPDATA%\GetEggs\geteggs.db`（可通过环境变量 `GETEGGS_HOME` 覆盖）。
-- `qoder_pat.json`、`workbuddy_browser_state.json` 与 `trae_auth.json` 在 Windows 下使用当前用户的 DPAPI 加密存储；兼容历史明文文件，并在下次写入时自动迁移为加密格式。
+- `qoder_pat.json`、`workbuddy_browser_state.json`、`workbuddy_accounts\*.json` 与 `trae_auth.json` 在 Windows 下使用当前用户的 DPAPI 加密存储；兼容历史明文文件，并在下次写入时自动迁移为加密格式。
 - Trae 国内版默认**只读**读取 `%APPDATA%\Trae CN\User\globalStorage\storage.json`（自动兼容 `TRAE SOLO CN` 客户端，也可在高级配置中指定路径），不会修改客户端文件；真实设备号、accessToken、refreshToken 与设备私钥不会以明文写入日志或返回前端。
 - `ui-state.json` 保存当前 Web 服务地址与一次性启动令牌，仅用于本机打开页面；服务重启后令牌会自动更新。
 - 程序**不存储明文密码**，也**不回传原始 Token 到前端 Web 页面**；遇到登录态失效、加密封装凭证或人机验证时会停止重试并提示手动处理。

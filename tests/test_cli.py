@@ -1024,3 +1024,95 @@ def test_cli_run_hidden_scheduled_suppresses_info_logs_but_keeps_warnings(
     assert interactive_res.exit_code == 0
     assert "INFO_HIDDEN_CHECK" in interactive_res.output
     assert "WARN_VISIBLE_CHECK" in interactive_res.output
+
+
+def test_cli_accounts_crud_run_doctor_and_status(tmp_path: Path, monkeypatch) -> None:
+    from geteggs.core.config import get_workbuddy_account_state_path
+    from geteggs.core.models import CheckinResult, CheckinStatus, RunSummary, TriggerType
+    from geteggs.core.secure_store import save_secure_json
+    from geteggs.core.storage import Storage
+
+    monkeypatch.setenv("GETEGGS_HOME", str(tmp_path))
+
+    # Empty state message.
+    empty_res = runner.invoke(cli.app, ["accounts", "list"])
+    assert empty_res.exit_code == 0
+    assert "单账号模式" in empty_res.output
+
+    # Import legacy browser state.
+    legacy_path = tmp_path / "workbuddy_browser_state.json"
+    save_secure_json(
+        legacy_path,
+        {
+            "cookies": [{"name": "sid", "value": "tok", "domain": ".codebuddy.cn"}],
+            "origins": [
+                {
+                    "origin": "https://www.codebuddy.cn",
+                    "localStorage": [{"name": "uid", "value": "u_cli_123456"}],
+                }
+            ],
+        },
+    )
+    imp_res = runner.invoke(cli.app, ["accounts", "import-legacy", "--name", "主号"])
+    assert imp_res.exit_code == 0
+    assert "主号" in imp_res.output
+
+    add_res = runner.invoke(cli.app, ["accounts", "add", "小号"])
+    assert add_res.exit_code == 0
+    assert "小号" in add_res.output
+
+    list_res = runner.invoke(cli.app, ["accounts", "list"])
+    assert list_res.exit_code == 0
+    assert "主号" in list_res.output
+    assert "小号" in list_res.output
+    assert "已授权" in list_res.output
+    assert "待授权" in list_res.output
+
+    dis_res = runner.invoke(cli.app, ["accounts", "disable", "小号"])
+    assert dis_res.exit_code == 0
+    en_res = runner.invoke(cli.app, ["accounts", "enable", "小号"])
+    assert en_res.exit_code == 0
+
+    # Doctor & status display multi-account rows.
+    doc_res = runner.invoke(cli.app, ["doctor", "-p", "workbuddy"])
+    assert doc_res.exit_code == 0
+    assert "WorkBuddy · 主号" in doc_res.output
+    assert "WorkBuddy · 小号" in doc_res.output
+
+    st_res = runner.invoke(cli.app, ["status"])
+    assert st_res.exit_code == 0
+    assert "WorkBuddy · 主号" in st_res.output
+    assert "WorkBuddy · 小号" in st_res.output
+
+    # Run with -a targets that specific account_id.
+    captured: dict[str, object] = {}
+
+    async def fake_run(self, **kwargs):
+        captured.update(kwargs)
+        return RunSummary(
+            run_id="r-acc",
+            trigger_type=TriggerType.MANUAL_CLI,
+            started_at="2026-12-02T01:00:00+00:00",
+            finished_at="2026-12-02T01:00:01+00:00",
+            results=[
+                CheckinResult(
+                    provider_id="workbuddy",
+                    display_name="WorkBuddy · 主号",
+                    status=CheckinStatus.SUCCESS,
+                    message="ok",
+                    biz_date="2026-12-02",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(cli.CheckinRunner, "run", fake_run)
+    run_res = runner.invoke(cli.app, ["run", "-p", "workbuddy", "-a", "主号"])
+    assert run_res.exit_code == 0
+    acc_main = Storage().find_provider_account("workbuddy", "主号")
+    assert acc_main is not None
+    assert captured["provider_ids"] == ["workbuddy"]
+    assert captured["account_ids"] == [acc_main.account_id]
+
+    rm_res = runner.invoke(cli.app, ["accounts", "remove", "主号"])
+    assert rm_res.exit_code == 0
+    assert not get_workbuddy_account_state_path(acc_main.account_id).exists()

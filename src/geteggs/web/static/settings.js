@@ -59,6 +59,11 @@ const PROVIDER_EXTRA_FIELDS = {
       label: "自定义浏览器会话文件 (storageState JSON)",
       placeholder: "留空使用默认加密会话文件",
     },
+    {
+      name: "account_interval_seconds",
+      label: "多账号间隔（秒，0 为关闭，留空默认 3-8 秒随机）",
+      placeholder: "留空默认 3-8 秒，可填 0-60",
+    },
   ],
   qoder: [
     {
@@ -358,7 +363,7 @@ function buildProviderAdvancedForm(provider) {
       (field) => `
       <label class="field">
         <span>${escapeHtml(field.label)}</span>
-        <input name="${escapeHtml(field.name)}" type="text" class="input" value="${escapeHtml(extra[field.name] || "")}" placeholder="${escapeHtml(field.placeholder)}" />
+        <input name="${escapeHtml(field.name)}" type="text" class="input" value="${escapeHtml(extra[field.name] ?? "")}" placeholder="${escapeHtml(field.placeholder)}" />
       </label>
     `
     )
@@ -390,6 +395,91 @@ function buildProviderAdvancedForm(provider) {
   `;
 }
 
+function renderAccountManagerBody(provider) {
+  const pid = provider.provider_id;
+  const pidEsc = escapeHtml(pid);
+  const accounts = provider.accounts || [];
+  const docReport = doctorByProvider.get(pid);
+  const docByAccount = new Map(
+    (docReport?.accounts || []).map((item) => [item.account_id, item])
+  );
+
+  const legacyHtml =
+    !accounts.length && provider.has_legacy_browser_state
+      ? `
+      <div class="account-legacy-banner">
+        <span>检测到已有单账号浏览器会话，可一键导入为账号列表中的第一个账号。</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-import-legacy-account="${pidEsc}">导入已有会话</button>
+      </div>
+    `
+      : "";
+
+  const listHtml = accounts.length
+    ? `<div class="account-manager-list">${accounts
+        .map((acc) => {
+          const aidEsc = escapeHtml(acc.account_id);
+          const docItem = docByAccount.get(acc.account_id);
+          const ready = docItem ? Boolean(docItem.healthy) : Boolean(acc.has_session);
+          const pillCls = ready ? "pill-ok" : "pill-warn";
+          const pillText = docItem
+            ? docItem.healthy
+              ? "健康就绪"
+              : "需要授权"
+            : acc.has_session
+              ? "已授权"
+              : "待授权";
+          return `
+            <div class="account-item" data-account-item="${aidEsc}">
+              <div class="account-item-main">
+                <span class="account-item-name">${escapeHtml(acc.name)}</span>
+                ${acc.account_label ? `<span class="account-item-meta">${escapeHtml(acc.account_label)}</span>` : ""}
+                <span class="pill ${pillCls}">${pillText}</span>
+              </div>
+              <div class="account-item-controls">
+                <label class="switch-field" title="开启或停用该账号自动签到">
+                  <input type="checkbox" role="switch" class="switch-input" data-account-toggle="${pidEsc}" data-account-id="${aidEsc}" ${acc.enabled ? "checked" : ""} />
+                  <span>启用</span>
+                </label>
+                <button type="button" class="btn btn-secondary btn-xs" data-auth-browser="${pidEsc}" data-account-id="${aidEsc}">${acc.has_session ? "重新授权" : "浏览器授权"}</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-rename-account="${pidEsc}" data-account-id="${aidEsc}">重命名</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-delete-account="${pidEsc}" data-account-id="${aidEsc}">删除</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("")}</div>`
+    : `<p class="muted">尚未添加多账号。未添加时沿用单账号模式；添加账号后将严格按账号列表依次签到，不读取桌面端登录态。</p>`;
+
+  const fallbackSingleBtns = !accounts.length
+    ? `
+      <div class="inline-actions" style="margin-top: 8px;">
+        <button type="button" class="btn btn-secondary btn-sm" data-auth-browser="${pidEsc}">浏览器授权（单会话）</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-launch-provider="${pidEsc}">打开客户端</button>
+      </div>
+    `
+    : "";
+
+  return `
+    ${legacyHtml}
+    ${listHtml}
+    <div class="account-add-row">
+      <input type="text" class="input input-sm" maxlength="40" data-new-account-name="${pidEsc}" placeholder="输入新账号备注名（如：主号、工作号）" aria-label="新账号名称" />
+      <button type="button" class="btn btn-primary btn-sm" data-add-account="${pidEsc}">+ 添加账号</button>
+    </div>
+    ${fallbackSingleBtns}
+  `;
+}
+
+function refreshAccountManagerUi(providerId) {
+  const provider = settingsProviders.find((p) => p.provider_id === providerId);
+  const host = document.querySelector(
+    `[data-accounts-host="${CSS.escape(providerId)}"]`
+  );
+  if (provider && host) {
+    host.innerHTML = renderAccountManagerBody(provider);
+  }
+}
+
 function buildCredentialBlock(provider) {
   const pid = provider.provider_id;
   if (pid === "qoder") {
@@ -401,6 +491,18 @@ function buildCredentialBlock(provider) {
           <input id="qoder-pat-token" type="password" class="input" autocomplete="off" spellcheck="false" placeholder="粘贴 pt- / jt- 开头的 Qoder CN PAT（本地 DPAPI 加密存储）" />
           <button id="btn-save-qoder-pat" type="button" class="btn btn-primary btn-sm">保存 PAT</button>
           <button id="btn-clear-qoder-pat" type="button" class="btn btn-ghost btn-sm">清除</button>
+        </div>
+      </div>
+    `;
+  }
+  if (provider.supports_multi_account && provider.supports_browser_auth) {
+    return `
+      <div class="tool-cred-box">
+        <div class="account-manager-head">
+          <h4>WorkBuddy 多账号与浏览器授权</h4>
+        </div>
+        <div data-accounts-host="${escapeHtml(pid)}">
+          ${renderAccountManagerBody(provider)}
         </div>
       </div>
     `;
@@ -552,7 +654,15 @@ function updateToolCardDoctorUi(providerId) {
   if (summary) {
     let quickBtn = "";
     if (!report.healthy) {
-      if (provider?.supports_browser_auth) {
+      if (provider?.supports_multi_account && (provider.accounts?.length || 0) > 0) {
+        const firstBad = (report.accounts || []).find((a) => !a.healthy);
+        if (firstBad) {
+          const accLabel = firstBad.account_name || firstBad.account_id;
+          quickBtn = `<button type="button" class="btn btn-secondary btn-sm" data-auth-browser="${escapeHtml(providerId)}" data-account-id="${escapeHtml(firstBad.account_id)}">授权「${escapeHtml(accLabel)}」</button>`;
+        } else {
+          quickBtn = `<button type="button" class="btn btn-secondary btn-sm" data-open-account-mgr="${escapeHtml(providerId)}">管理账号</button>`;
+        }
+      } else if (provider?.supports_browser_auth) {
         quickBtn = `<button type="button" class="btn btn-secondary btn-sm" data-auth-browser="${escapeHtml(providerId)}">浏览器授权</button>`;
       } else if (providerId === "qoder") {
         quickBtn = `<button type="button" class="btn btn-secondary btn-sm" data-focus-pat="qoder">配置 PAT</button>`;
@@ -601,6 +711,7 @@ function updateToolCardDoctorUi(providerId) {
       </div>
     `;
   }
+  refreshAccountManagerUi(providerId);
 }
 
 async function runDoctor({ providerId = null, silent = false } = {}) {
@@ -661,9 +772,50 @@ async function runDoctor({ providerId = null, silent = false } = {}) {
   }
 }
 
+async function reloadProviderAccounts(providerId) {
+  const provider = settingsProviders.find((p) => p.provider_id === providerId);
+  if (!provider?.supports_multi_account) return;
+  try {
+    const data = await apiFetch(
+      `/api/providers/${encodeURIComponent(providerId)}/accounts`
+    );
+    provider.accounts = data.accounts || [];
+    provider.has_legacy_browser_state = Boolean(data.has_legacy_browser_state);
+    refreshAccountManagerUi(providerId);
+  } catch {
+    // Keep existing UI state on transient failure.
+  }
+}
+
+async function syncScheduleAfterAccountChange(baseMessage) {
+  if (lastScheduleInfo?.installed && canAutoSyncSchedule()) {
+    try {
+      const synced = await syncScheduleIfInstalled();
+      showBanner(
+        synced
+          ? `${baseMessage}，计划任务执行时限已同步`
+          : `${baseMessage}；计划任务当前忙碌，请稍后手动同步执行时限`
+      );
+      return;
+    } catch (err) {
+      showBanner(`${baseMessage}，但计划任务时限同步失败：${err.message}`, true);
+      return;
+    }
+  }
+  if (lastScheduleInfo?.installed) {
+    showBanner(
+      `${baseMessage}；当前没有管理员权限，请点击「安装 / 更新计划任务」同步执行时限。`
+    );
+    return;
+  }
+  showBanner(baseMessage);
+}
+
 export function refreshProviderDoctor(providerId) {
   if (!settingsFetched || !providerId) return;
-  void runDoctor({ providerId, silent: true });
+  void reloadProviderAccounts(providerId).then(() => {
+    void runDoctor({ providerId, silent: true });
+  });
 }
 
 function setToolExpanded(providerId, expand) {
@@ -699,7 +851,7 @@ function resetProviderForm(providerId) {
 
   for (const field of getProviderExtraFields(providerId)) {
     const input = form.querySelector(`[name="${CSS.escape(field.name)}"]`);
-    if (input) input.value = extra[field.name] || "";
+    if (input) input.value = extra[field.name] ?? "";
   }
   const earliestInput = form.querySelector("[name='earliest_time']");
   const businessStartInput = form.querySelector("[name='business_day_start']");
@@ -733,7 +885,22 @@ async function submitProviderForm(form) {
   try {
     const payload = {};
     for (const field of getProviderExtraFields(pid)) {
-      payload[field.name] = form.querySelector(`[name="${CSS.escape(field.name)}"]`)?.value ?? "";
+      const rawVal = form.querySelector(`[name="${CSS.escape(field.name)}"]`)?.value ?? "";
+      if (field.name === "account_interval_seconds") {
+        const trimmed = rawVal.trim();
+        if (trimmed === "") {
+          payload.account_interval_seconds = null;
+        } else {
+          const intervalNum = Number(trimmed);
+          if (!Number.isInteger(intervalNum) || intervalNum < 0 || intervalNum > 60) {
+            showBanner("多账号签到间隔必须是 0-60 秒之间的整数。", true);
+            return;
+          }
+          payload.account_interval_seconds = intervalNum;
+        }
+      } else {
+        payload[field.name] = rawVal;
+      }
     }
     const earliest = form.querySelector("[name='earliest_time']")?.value;
     if (earliest) payload.earliest_time = earliest;
@@ -1143,7 +1310,153 @@ export function initSettings(userCallbacks = {}) {
     }
     const authBtn = ev.target.closest("[data-auth-browser]");
     if (authBtn) {
-      callbacks.onAuthBrowser(authBtn.dataset.authBrowser, authBtn);
+      callbacks.onAuthBrowser(
+        authBtn.dataset.authBrowser,
+        authBtn,
+        authBtn.dataset.accountId || null
+      );
+      return;
+    }
+    const addAccountBtn = ev.target.closest("[data-add-account]");
+    if (addAccountBtn) {
+      const pid = addAccountBtn.dataset.addAccount;
+      const input = toolsList.querySelector(
+        `[data-new-account-name="${CSS.escape(pid)}"]`
+      );
+      const name = input?.value.trim() || "";
+      if (!name) {
+        showBanner("请先输入账号备注名。", true);
+        input?.focus();
+        return;
+      }
+      addAccountBtn.disabled = true;
+      try {
+        await apiFetch(`/api/providers/${encodeURIComponent(pid)}/accounts`, {
+          method: "POST",
+          body: JSON.stringify({ name, enabled: true }),
+        });
+        if (input) input.value = "";
+        await reloadProviderAccounts(pid);
+        void runDoctor({ providerId: pid, silent: true });
+        callbacks.onOverviewRefresh(true);
+        await syncScheduleAfterAccountChange(
+          `已添加账号「${name}」，请点击「浏览器授权」完成登录`
+        );
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        addAccountBtn.disabled = false;
+      }
+      return;
+    }
+    const importBtn = ev.target.closest("[data-import-legacy-account]");
+    if (importBtn) {
+      const pid = importBtn.dataset.importLegacyAccount;
+      importBtn.disabled = true;
+      try {
+        const res = await apiFetch(
+          `/api/providers/${encodeURIComponent(pid)}/accounts/import-legacy`,
+          { method: "POST", body: JSON.stringify({ name: "默认账号", enabled: true }) }
+        );
+        await reloadProviderAccounts(pid);
+        void runDoctor({ providerId: pid, silent: true });
+        callbacks.onOverviewRefresh(true);
+        await syncScheduleAfterAccountChange(
+          `已导入已有会话为「${res.account?.name || "默认账号"}」`
+        );
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        importBtn.disabled = false;
+      }
+      return;
+    }
+    const renameBtn = ev.target.closest("[data-rename-account]");
+    if (renameBtn) {
+      const pid = renameBtn.dataset.renameAccount;
+      const aid = renameBtn.dataset.accountId;
+      const item = renameBtn.closest("[data-account-item]");
+      const provider = settingsProviders.find((p) => p.provider_id === pid);
+      const acc = (provider?.accounts || []).find((a) => a.account_id === aid);
+      if (!item || !acc) return;
+      const main = item.querySelector(".account-item-main");
+      if (!main) return;
+      main.innerHTML = `
+        <input type="text" class="input input-sm" maxlength="40" data-rename-input="${escapeHtml(aid)}" value="${escapeHtml(acc.name)}" aria-label="新的账号名称" />
+        <button type="button" class="btn btn-primary btn-xs" data-rename-save="${escapeHtml(pid)}" data-account-id="${escapeHtml(aid)}">保存</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-rename-cancel="${escapeHtml(pid)}">取消</button>
+      `;
+      main.querySelector("[data-rename-input]")?.focus();
+      return;
+    }
+    const renameCancelBtn = ev.target.closest("[data-rename-cancel]");
+    if (renameCancelBtn) {
+      refreshAccountManagerUi(renameCancelBtn.dataset.renameCancel);
+      return;
+    }
+    const renameSaveBtn = ev.target.closest("[data-rename-save]");
+    if (renameSaveBtn) {
+      const pid = renameSaveBtn.dataset.renameSave;
+      const aid = renameSaveBtn.dataset.accountId;
+      const item = renameSaveBtn.closest("[data-account-item]");
+      const input = item?.querySelector("[data-rename-input]");
+      const newName = input?.value.trim() || "";
+      if (!newName) {
+        showBanner("账号名称不能为空。", true);
+        input?.focus();
+        return;
+      }
+      renameSaveBtn.disabled = true;
+      try {
+        await apiFetch(
+          `/api/providers/${encodeURIComponent(pid)}/accounts/${encodeURIComponent(aid)}`,
+          { method: "PUT", body: JSON.stringify({ name: newName }) }
+        );
+        await reloadProviderAccounts(pid);
+        void runDoctor({ providerId: pid, silent: true });
+        callbacks.onOverviewRefresh(true);
+        showBanner(`已将账号重命名为「${newName}」`);
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        renameSaveBtn.disabled = false;
+      }
+      return;
+    }
+    const deleteBtn = ev.target.closest("[data-delete-account]");
+    if (deleteBtn) {
+      const pid = deleteBtn.dataset.deleteAccount;
+      const aid = deleteBtn.dataset.accountId;
+      const provider = settingsProviders.find((p) => p.provider_id === pid);
+      const acc = (provider?.accounts || []).find((a) => a.account_id === aid);
+      const accName = acc?.name || aid;
+      const confirmed = await confirmAction({
+        title: "删除 WorkBuddy 账号",
+        message: `确定删除账号「${accName}」吗？`,
+        impacts: [
+          "删除该账号在本机保存的加密浏览器会话文件",
+          "历史签到流水与运行记录仍会保留",
+          "如果列表删空，WorkBuddy 将回退到单账号模式",
+        ],
+        confirmText: "确认删除",
+        danger: true,
+      });
+      if (!confirmed) return;
+      deleteBtn.disabled = true;
+      try {
+        await apiFetch(
+          `/api/providers/${encodeURIComponent(pid)}/accounts/${encodeURIComponent(aid)}`,
+          { method: "DELETE" }
+        );
+        await reloadProviderAccounts(pid);
+        void runDoctor({ providerId: pid, silent: true });
+        callbacks.onOverviewRefresh(true);
+        await syncScheduleAfterAccountChange(`已删除账号「${accName}」`);
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        deleteBtn.disabled = false;
+      }
       return;
     }
     const launchBtn = ev.target.closest("[data-launch-provider]");
@@ -1159,6 +1472,11 @@ export function initSettings(userCallbacks = {}) {
     const openAdvBtn = ev.target.closest("[data-open-tool-adv]");
     if (openAdvBtn) {
       focusTool(openAdvBtn.dataset.openToolAdv, { openAdvanced: true });
+      return;
+    }
+    const openMgrBtn = ev.target.closest("[data-open-account-mgr]");
+    if (openMgrBtn) {
+      focusTool(openMgrBtn.dataset.openAccountMgr, { openAdvanced: false });
       return;
     }
     const resetBtn = ev.target.closest("[data-reset-provider-form]");
@@ -1260,6 +1578,30 @@ export function initSettings(userCallbacks = {}) {
         showBanner(err.message, true);
       } finally {
         toggle.disabled = false;
+      }
+      return;
+    }
+    const accountToggle = ev.target.closest("[data-account-toggle]");
+    if (accountToggle) {
+      const pid = accountToggle.dataset.accountToggle;
+      const aid = accountToggle.dataset.accountId;
+      const enabled = accountToggle.checked;
+      accountToggle.disabled = true;
+      try {
+        await apiFetch(
+          `/api/providers/${encodeURIComponent(pid)}/accounts/${encodeURIComponent(aid)}`,
+          { method: "PUT", body: JSON.stringify({ enabled }) }
+        );
+        await reloadProviderAccounts(pid);
+        callbacks.onOverviewRefresh(true);
+        await syncScheduleAfterAccountChange(
+          `已${enabled ? "启用" : "停用"}账号自动签到`
+        );
+      } catch (err) {
+        accountToggle.checked = !enabled;
+        showBanner(err.message, true);
+      } finally {
+        accountToggle.disabled = false;
       }
       return;
     }

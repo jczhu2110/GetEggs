@@ -508,3 +508,85 @@ def test_workbuddy_browser_already_checked_in_wins_over_inactive(
     )
     res = asyncio.run(provider.checkin(cfg, "2026-11-26"))
     assert res.status == CheckinStatus.ALREADY_DONE
+
+
+def test_workbuddy_multi_account_strictly_isolates_desktop_info_and_imports_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from geteggs.core.config import get_workbuddy_account_state_path
+    from geteggs.core.models import ProviderAccount
+
+    monkeypatch.setenv("GETEGGS_HOME", str(tmp_path))
+    monkeypatch.setenv("GETEGGS_WORKBUDDY_TOKEN", "env_should_be_ignored_in_multi")
+
+    # Desktop plaintext token should NEVER be used when an explicit account is supplied.
+    desktop_file = _write_json(
+        tmp_path / "workbuddy-desktop.info",
+        {"accessToken": "desktop_tok", "account": {"uid": "desktop_uid"}},
+    )
+    legacy_state = tmp_path / "legacy_browser_state.json"
+    save_secure_json(
+        legacy_state,
+        {
+            "cookies": [{"name": "sid", "value": "legacy_cookie", "domain": ".codebuddy.cn"}],
+            "origins": [
+                {
+                    "origin": "https://www.codebuddy.cn",
+                    "localStorage": [{"name": "uid", "value": "u_legacy_123456"}],
+                }
+            ],
+        },
+    )
+
+    acc1 = ProviderAccount(account_id="wb_acc1", provider_id="workbuddy", name="主号")
+    acc2 = ProviderAccount(account_id="wb_acc2", provider_id="workbuddy", name="未授权号")
+
+    cfg = ProviderConfig(
+        provider_id="workbuddy",
+        extra={
+            "auth_file_path": str(desktop_file),
+            "browser_state_path": str(legacy_state),
+        },
+    )
+    provider = WorkBuddyProvider()
+    assert provider.has_legacy_browser_state(cfg) is True
+
+    ok, _msg, parsed = provider.import_legacy_browser_state(cfg, acc1.account_id)
+    assert ok is True
+    assert parsed is not None and parsed["uid"] == "u_legacy_123456"
+    assert get_workbuddy_account_state_path(acc1.account_id).is_file()
+
+    # Doctor for acc1 reads isolated state; doctor for acc2 stays unhealthy without desktop fallback.
+    doc1 = asyncio.run(provider.doctor(cfg, account=acc1))
+    assert doc1.healthy is True
+    assert doc1.account_id == "wb_acc1"
+    assert doc1.account_label == "u_l***456"
+
+    doc2 = asyncio.run(provider.doctor(cfg, account=acc2))
+    assert doc2.healthy is False
+    assert doc2.auth_file_found is False
+    assert doc2.account_id == "wb_acc2"
+
+    # Checkin for acc2 must return UNAVAILABLE rather than leaking desktop_tok or env token.
+    res2 = asyncio.run(provider.checkin(cfg, "2026-12-02", account=acc2))
+    assert res2.status == CheckinStatus.UNAVAILABLE
+    assert res2.raw_error_type == "NoAuthState"
+    assert res2.account_id == "wb_acc2"
+    assert res2.display_name == "WorkBuddy · 未授权号"
+
+    # Checkin for acc1 uses acc1's isolated state via browser_checkin_fn.
+    captured_paths: list[Path] = []
+
+    async def fake_browser_checkin(state_path: Path, **_kwargs: Any) -> dict[str, Any]:
+        captured_paths.append(state_path)
+        return {
+            "authenticated": True,
+            "statusRes": {"status": 200, "data": {"code": 0, "data": {"checkedIn": True}}},
+        }
+
+    provider_with_mock = WorkBuddyProvider(browser_checkin_fn=fake_browser_checkin)
+    res1 = asyncio.run(provider_with_mock.checkin(cfg, "2026-12-02", account=acc1))
+    assert res1.status == CheckinStatus.ALREADY_DONE
+    assert res1.account_id == "wb_acc1"
+    assert res1.display_name == "WorkBuddy · 主号"
+    assert captured_paths == [get_workbuddy_account_state_path(acc1.account_id)]

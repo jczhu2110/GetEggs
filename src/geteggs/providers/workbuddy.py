@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     import httpx
 
 from geteggs.core.config import (
+    get_workbuddy_account_state_path,
     is_unc_path,
     validate_provider_base_url,
 )
@@ -22,8 +23,10 @@ from geteggs.core.models import (
     CheckinResult,
     CheckinStatus,
     DoctorResult,
+    ProviderAccount,
     ProviderConfig,
 )
+from geteggs.core.secure_store import load_secure_json, save_secure_json
 from geteggs.providers.base import (
     BaseProvider,
     LogCallback,
@@ -335,6 +338,7 @@ class WorkBuddyProvider(BaseProvider):
     display_name = "WorkBuddy"
     description = "腾讯 WorkBuddy（原 CodeBuddy）本地客户端或受控浏览器授权态每日自动签到"
     supports_browser_auth = True
+    supports_multi_account = True
 
     def __init__(
         self,
@@ -345,6 +349,56 @@ class WorkBuddyProvider(BaseProvider):
         self._transport = transport
         self._browser_checkin_fn = browser_checkin_fn or browser_checkin_session
         self._browser_auth_fn = browser_auth_fn or interactive_browser_login
+
+    def _resolve_state_path(
+        self, config: ProviderConfig, account: Optional[ProviderAccount] = None
+    ) -> Path:
+        if account is not None:
+            return get_workbuddy_account_state_path(account.account_id)
+        return get_browser_state_path(config)
+
+    def _display_name_for(self, account: Optional[ProviderAccount] = None) -> str:
+        if account is not None:
+            return f"{self.display_name} · {account.name}"
+        return self.display_name
+
+    def _tag_result(
+        self,
+        result: CheckinResult,
+        account: Optional[ProviderAccount] = None,
+    ) -> CheckinResult:
+        if account is None:
+            return result
+        return result.model_copy(
+            update={
+                "account_id": account.account_id,
+                "account_name": account.name,
+                "display_name": self._display_name_for(account),
+            }
+        )
+
+    def has_legacy_browser_state(self, config: ProviderConfig) -> bool:
+        state_path = get_browser_state_path(config)
+        return parse_storage_state(state_path) is not None
+
+    def import_legacy_browser_state(
+        self, config: ProviderConfig, account_id: str
+    ) -> tuple[bool, str, Optional[dict[str, Any]]]:
+        from geteggs.providers.workbuddy_browser import parse_storage_state_dict
+
+        legacy_path = get_browser_state_path(config)
+        if not legacy_path.is_file():
+            return False, "未找到可导入的旧版浏览器会话文件。", None
+        try:
+            raw_state = load_secure_json(legacy_path)
+        except (OSError, ValueError) as exc:
+            return False, f"旧版浏览器会话读取失败：{exc}", None
+        parsed = parse_storage_state_dict(raw_state)
+        if not parsed:
+            return False, "旧版浏览器会话无效或已过期，请直接为新账号执行浏览器授权。", None
+        target_path = get_workbuddy_account_state_path(account_id)
+        save_secure_json(target_path, raw_state)
+        return True, f"已导入旧版浏览器会话至 {target_path}", parsed
 
     def detect_client_exe(self, config: ProviderConfig) -> Optional[str]:
         for path in _candidate_exe_paths(config):
@@ -359,10 +413,15 @@ class WorkBuddyProvider(BaseProvider):
         return None
 
     def _resolve_base_urls(
-        self, config: ProviderConfig, creds: Optional[WorkBuddyCredentials]
+        self,
+        config: ProviderConfig,
+        creds: Optional[WorkBuddyCredentials],
+        *,
+        account: Optional[ProviderAccount] = None,
     ) -> list[str]:
         urls: list[str] = []
         for raw in (
+            account.base_url if account else None,
             config.extra.get("base_url"),
             creds.domain if creds else None,
             *DEFAULT_BASE_URLS,
@@ -420,9 +479,13 @@ class WorkBuddyProvider(BaseProvider):
         return headers
 
     def _load_browser_credentials(
-        self, config: ProviderConfig, info_meta: Optional[CredentialFormatError] = None
+        self,
+        config: ProviderConfig,
+        info_meta: Optional[CredentialFormatError] = None,
+        *,
+        account: Optional[ProviderAccount] = None,
     ) -> Optional[WorkBuddyCredentials]:
-        state_path = get_browser_state_path(config)
+        state_path = self._resolve_state_path(config, account)
         parsed = parse_storage_state(state_path)
         if not parsed:
             return None
@@ -441,16 +504,27 @@ class WorkBuddyProvider(BaseProvider):
             cookie_entries=parsed.get("cookie_entries") or None,
         )
 
-    async def authorize_browser(self, config: ProviderConfig) -> tuple[bool, str]:
-        state_path = get_browser_state_path(config)
+    async def authorize_browser(
+        self,
+        config: ProviderConfig,
+        *,
+        account: Optional[ProviderAccount] = None,
+    ) -> tuple[bool, str]:
+        state_path = self._resolve_state_path(config, account)
         base_url: Optional[str] = None
-        raw_base = _normalize_base_url(config.extra.get("base_url"))
-        if raw_base:
+        for raw_candidate in (
+            account.base_url if account else None,
+            config.extra.get("base_url"),
+        ):
+            raw_base = _normalize_base_url(raw_candidate)
+            if not raw_base:
+                continue
             try:
                 base_url = validate_provider_base_url(self.id, raw_base)
+                break
             except ValueError as exc:
                 return False, str(exc)
-        if not base_url:
+        if not base_url and account is None:
             auth_path = self.find_auth_file(config)
             if auth_path:
                 try:
@@ -469,8 +543,66 @@ class WorkBuddyProvider(BaseProvider):
             login_url=f"{base_url}/profile/usage",
         )
 
-    async def doctor(self, config: ProviderConfig) -> DoctorResult:
+    async def doctor(
+        self,
+        config: ProviderConfig,
+        *,
+        account: Optional[ProviderAccount] = None,
+    ) -> DoctorResult:
         exe_path = self.detect_client_exe(config)
+        if account is not None:
+            state_path = self._resolve_state_path(config, account)
+            browser_creds = self._load_browser_credentials(config, account=account)
+            display_name = self._display_name_for(account)
+            if browser_creds:
+                label = (
+                    mask_secret(browser_creds.uid)
+                    or account.account_label
+                    or account.name
+                )
+                return DoctorResult(
+                    provider_id=self.id,
+                    display_name=display_name,
+                    client_installed=exe_path is not None,
+                    client_exe_path=exe_path,
+                    auth_file_found=True,
+                    auth_file_path=browser_creds.source_path,
+                    auth_readable=True,
+                    account_label=label,
+                    account_id=account.account_id,
+                    account_name=account.name,
+                    token_expires_at=browser_creds.expires_at,
+                    healthy=True,
+                    message=f"账号「{account.name}」已就绪（受控浏览器隔离会话）。",
+                    details={
+                        "auth_mode": "browser_state",
+                        "account_id": account.account_id,
+                    },
+                )
+            has_file = state_path.is_file()
+            return DoctorResult(
+                provider_id=self.id,
+                display_name=display_name,
+                client_installed=exe_path is not None,
+                client_exe_path=exe_path,
+                auth_file_found=has_file,
+                auth_file_path=str(state_path) if has_file else None,
+                auth_readable=False,
+                account_label=account.account_label,
+                account_id=account.account_id,
+                account_name=account.name,
+                healthy=False,
+                message=(
+                    f"账号「{account.name}」浏览器会话文件不可用或已失效，请重新完成浏览器授权。"
+                    if has_file
+                    else f"账号「{account.name}」尚未完成浏览器授权，请点击「浏览器授权」完成登录。"
+                ),
+                details={
+                    "auth_mode": "browser_state",
+                    "account_id": account.account_id,
+                },
+            )
+
         auth_path = self.find_auth_file(config)
         browser_creds = self._load_browser_credentials(config)
 
@@ -858,11 +990,12 @@ class WorkBuddyProvider(BaseProvider):
         dry_run: bool,
         log: Optional[LogCallback],
         started: float,
+        account: Optional[ProviderAccount] = None,
     ) -> CheckinResult:
         def elapsed_ms() -> int:
             return int((time.perf_counter() - started) * 1000)
 
-        state_path = get_browser_state_path(config)
+        state_path = self._resolve_state_path(config, account)
         try:
             outcome = await self._browser_checkin_fn(
                 state_path,
@@ -1041,6 +1174,25 @@ class WorkBuddyProvider(BaseProvider):
         *,
         dry_run: bool = False,
         log: Optional[LogCallback] = None,
+        account: Optional[ProviderAccount] = None,
+    ) -> CheckinResult:
+        result = await self._checkin_impl(
+            config,
+            biz_date,
+            dry_run=dry_run,
+            log=log,
+            account=account,
+        )
+        return self._tag_result(result, account)
+
+    async def _checkin_impl(
+        self,
+        config: ProviderConfig,
+        biz_date: str,
+        *,
+        dry_run: bool = False,
+        log: Optional[LogCallback] = None,
+        account: Optional[ProviderAccount] = None,
     ) -> CheckinResult:
         import httpx
 
@@ -1049,44 +1201,63 @@ class WorkBuddyProvider(BaseProvider):
         def elapsed_ms() -> int:
             return int((time.perf_counter() - started) * 1000)
 
-        auth_path = self.find_auth_file(config)
         creds: Optional[WorkBuddyCredentials] = None
         info_err: Optional[CredentialFormatError] = None
         using_browser_state = False
 
-        if auth_path:
-            try:
-                creds = parse_auth_file(auth_path)
-            except CredentialFormatError as exc:
-                info_err = exc
-        elif (os.environ.get("GETEGGS_WORKBUDDY_TOKEN") or "").strip():
-            creds = WorkBuddyCredentials(
-                access_token=(os.environ.get("GETEGGS_WORKBUDDY_TOKEN") or "").strip(),
-                uid=os.environ.get("GETEGGS_WORKBUDDY_UID"),
-            )
-
-        if creds is None:
-            browser_creds = self._load_browser_credentials(config, info_err)
+        if account is not None:
+            browser_creds = self._load_browser_credentials(config, account=account)
             if browser_creds is None:
-                msg = (
-                    f"{info_err} 请运行 `geteggs auth workbuddy`（或在控制台点击“浏览器授权”）完成一次授权。"
-                    if info_err
-                    else "未找到可用的本地登录态或受控浏览器授权，请运行 `geteggs auth workbuddy` 完成一次授权。"
-                )
                 return CheckinResult(
                     provider_id=self.id,
                     display_name=self.display_name,
-                    status=CheckinStatus.NEEDS_MANUAL if info_err else CheckinStatus.UNAVAILABLE,
-                    message=msg,
+                    status=CheckinStatus.UNAVAILABLE,
+                    message=f"账号「{account.name}」尚未完成浏览器授权，请先点击「浏览器授权」。",
                     biz_date=biz_date,
                     duration_ms=elapsed_ms(),
                     dry_run=dry_run,
-                    raw_error_type="CredentialFormatError" if info_err else "NoAuthState",
+                    raw_error_type="NoAuthState",
                 )
             creds = browser_creds
             using_browser_state = True
+        else:
+            auth_path = self.find_auth_file(config)
+            if auth_path:
+                try:
+                    creds = parse_auth_file(auth_path)
+                except CredentialFormatError as exc:
+                    info_err = exc
+            elif (os.environ.get("GETEGGS_WORKBUDDY_TOKEN") or "").strip():
+                creds = WorkBuddyCredentials(
+                    access_token=(os.environ.get("GETEGGS_WORKBUDDY_TOKEN") or "").strip(),
+                    uid=os.environ.get("GETEGGS_WORKBUDDY_UID"),
+                )
 
-        base_urls = self._resolve_base_urls(config, creds)
+            if creds is None:
+                browser_creds = self._load_browser_credentials(config, info_err)
+                if browser_creds is None:
+                    msg = (
+                        f"{info_err} 请运行 `geteggs auth workbuddy`（或在控制台点击“浏览器授权”）完成一次授权。"
+                        if info_err
+                        else "未找到可用的本地登录态或受控浏览器授权，请运行 `geteggs auth workbuddy` 完成一次授权。"
+                    )
+                    return CheckinResult(
+                        provider_id=self.id,
+                        display_name=self.display_name,
+                        status=CheckinStatus.NEEDS_MANUAL if info_err else CheckinStatus.UNAVAILABLE,
+                        message=msg,
+                        biz_date=biz_date,
+                        duration_ms=elapsed_ms(),
+                        dry_run=dry_run,
+                        raw_error_type="CredentialFormatError" if info_err else "NoAuthState",
+                    )
+                creds = browser_creds
+                using_browser_state = True
+
+        base_urls = self._resolve_base_urls(config, creds, account=account)
+        browser_kwargs: dict[str, Any] = (
+            {"account": account} if account is not None else {}
+        )
 
         # Cookie-only browser state skips direct httpx and runs directly in headless Edge context.
         if using_browser_state and not creds.access_token:
@@ -1098,6 +1269,7 @@ class WorkBuddyProvider(BaseProvider):
                 dry_run=dry_run,
                 log=log,
                 started=started,
+                **browser_kwargs,
             )
 
         if log:
@@ -1133,21 +1305,23 @@ class WorkBuddyProvider(BaseProvider):
                         dry_run=dry_run,
                         log=log,
                         started=started,
+                        **browser_kwargs,
                     )
-                browser_creds = self._load_browser_credentials(config, info_err)
-                if browser_creds is not None:
-                    if log:
-                        log("info", "桌面登录态不可用，切换受控浏览器会话重试...")
-                    fallback_url = self._resolve_base_urls(config, browser_creds)[0]
-                    return await self._checkin_via_browser(
-                        config,
-                        biz_date,
-                        uid=browser_creds.uid,
-                        base_url=fallback_url,
-                        dry_run=dry_run,
-                        log=log,
-                        started=started,
-                    )
+                if account is None:
+                    browser_creds = self._load_browser_credentials(config, info_err)
+                    if browser_creds is not None:
+                        if log:
+                            log("info", "桌面登录态不可用，切换受控浏览器会话重试...")
+                        fallback_url = self._resolve_base_urls(config, browser_creds)[0]
+                        return await self._checkin_via_browser(
+                            config,
+                            biz_date,
+                            uid=browser_creds.uid,
+                            base_url=fallback_url,
+                            dry_run=dry_run,
+                            log=log,
+                            started=started,
+                        )
                 return CheckinResult(
                     provider_id=self.id,
                     display_name=self.display_name,
@@ -1313,21 +1487,23 @@ class WorkBuddyProvider(BaseProvider):
                         dry_run=dry_run,
                         log=log,
                         started=started,
+                        **browser_kwargs,
                     )
-                browser_creds = self._load_browser_credentials(config, info_err)
-                if browser_creds is not None:
-                    if log:
-                        log("info", "提交签到返回未授权，切换受控浏览器会话重试...")
-                    fallback_url = self._resolve_base_urls(config, browser_creds)[0]
-                    return await self._checkin_via_browser(
-                        config,
-                        biz_date,
-                        uid=browser_creds.uid,
-                        base_url=fallback_url,
-                        dry_run=dry_run,
-                        log=log,
-                        started=started,
-                    )
+                if account is None:
+                    browser_creds = self._load_browser_credentials(config, info_err)
+                    if browser_creds is not None:
+                        if log:
+                            log("info", "提交签到返回未授权，切换受控浏览器会话重试...")
+                        fallback_url = self._resolve_base_urls(config, browser_creds)[0]
+                        return await self._checkin_via_browser(
+                            config,
+                            biz_date,
+                            uid=browser_creds.uid,
+                            base_url=fallback_url,
+                            dry_run=dry_run,
+                            log=log,
+                            started=started,
+                        )
 
             if not (200 <= checkin_resp.status_code < 300):
                 try:

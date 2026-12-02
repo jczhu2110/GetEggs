@@ -16,6 +16,7 @@ import {
 
 const selectedProviders = new Set();
 const runningProviderIds = new Set();
+const runningAccountIds = new Set();
 let selectionInitialized = false;
 let selectionMode = false;
 let overviewSeq = 0;
@@ -47,15 +48,35 @@ function renderAlertStrip(providers) {
   const strip = $("#overview-alert-strip");
   if (!strip) return;
 
-  const issues = providers
-    .map((p) => {
-      const todayRec = p.today_record;
-      if (!todayRec || todayRec.ok) return null;
-      const status = todayRec.last_status || todayRec.status;
-      if (!status || !ACTION_NEEDED_STATUSES.has(status)) return null;
-      return { provider: p, status, message: todayRec.message || "需要处理" };
-    })
-    .filter(Boolean);
+  const issues = [];
+  providers.forEach((p) => {
+    const accounts = p.accounts || [];
+    if (accounts.length > 0) {
+      accounts.forEach((acc) => {
+        const todayRec = acc.today_record;
+        if (!todayRec || todayRec.ok) return;
+        const status = todayRec.last_status || todayRec.status;
+        if (!status || !ACTION_NEEDED_STATUSES.has(status)) return;
+        issues.push({
+          provider: p,
+          account: acc,
+          status,
+          message: todayRec.message || "需要处理",
+        });
+      });
+      return;
+    }
+    const todayRec = p.today_record;
+    if (!todayRec || todayRec.ok) return;
+    const status = todayRec.last_status || todayRec.status;
+    if (!status || !ACTION_NEEDED_STATUSES.has(status)) return;
+    issues.push({
+      provider: p,
+      account: null,
+      status,
+      message: todayRec.message || "需要处理",
+    });
+  });
 
   if (!issues.length) {
     strip.innerHTML = "";
@@ -65,21 +86,25 @@ function renderAlertStrip(providers) {
 
   strip.hidden = false;
   strip.innerHTML = issues
-    .map(({ provider: p, status, message }) => {
+    .map(({ provider: p, account: acc, status, message }) => {
       const pid = escapeHtml(p.provider_id);
+      const aidAttr = acc ? ` data-account-id="${escapeHtml(acc.account_id)}"` : "";
+      const titleText = acc ? `${p.display_name} · ${acc.name}` : p.display_name;
       const isErr = status === "auth_expired" || status === "schema_changed" || status === "failed";
       let actionHtml = `<button type="button" class="btn btn-secondary btn-sm" data-alert-config="${pid}">前往检查</button>`;
       if (["auth_expired", "needs_manual"].includes(status) && p.supports_browser_auth) {
-        actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-auth-browser="${pid}">去浏览器授权</button>`;
+        actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-auth-browser="${pid}"${aidAttr}>去浏览器授权</button>`;
+      } else if (acc && status === "unavailable" && p.supports_browser_auth) {
+        actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-auth-browser="${pid}"${aidAttr}>去浏览器授权</button>`;
       } else if (["auth_expired", "needs_manual"].includes(status)) {
         actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-alert-config="${pid}">去配置凭据</button>`;
       } else if (status === "failed") {
-        actionHtml = `<button type="button" class="btn btn-secondary btn-sm" data-run-provider="${pid}">重试</button>`;
+        actionHtml = `<button type="button" class="btn btn-secondary btn-sm" data-run-provider="${pid}"${aidAttr}>重试</button>`;
       }
       return `
         <div class="alert-item${isErr ? " is-error" : ""}">
           <div class="alert-item-copy">
-            <span class="alert-item-title">${escapeHtml(p.display_name)}</span>
+            <span class="alert-item-title">${escapeHtml(titleText)}</span>
             <span class="alert-item-msg" title="${escapeHtml(message)}">${escapeHtml(message)}</span>
           </div>
           <div class="inline-actions">${actionHtml}</div>
@@ -167,11 +192,23 @@ function updateRunningCardPills() {
       `[data-provider-card="${CSS.escape(p.provider_id)}"]`
     );
     const pillHost = card?.querySelector(".provider-head > .pill");
-    if (!pillHost) return;
-    const status = runningProviderIds.has(p.provider_id)
-      ? "running"
-      : p.today_record?.status;
-    pillHost.outerHTML = statusPill(status);
+    if (pillHost) {
+      const status = runningProviderIds.has(p.provider_id)
+        ? "running"
+        : p.today_record?.status;
+      pillHost.outerHTML = statusPill(status);
+    }
+    (p.accounts || []).forEach((acc) => {
+      const row = card?.querySelector(
+        `[data-account-row="${CSS.escape(acc.account_id)}"]`
+      );
+      const accPill = row?.querySelector(".provider-account-actions > .pill");
+      if (!accPill) return;
+      const accStatus = runningAccountIds.has(acc.account_id)
+        ? "running"
+        : acc.today_record?.status;
+      accPill.outerHTML = statusPill(accStatus);
+    });
   });
 }
 
@@ -179,6 +216,7 @@ function finishRun(triggerButton, originalHtml) {
   appState.activeRun = false;
   appState.historyDirty = true;
   runningProviderIds.clear();
+  runningAccountIds.clear();
   updateRunningCardPills();
   setRunButtonsBusy(false);
   if (triggerButton && triggerButton.isConnected && originalHtml !== undefined) {
@@ -257,28 +295,38 @@ export async function loadOverview(silent = false) {
     renderAlertStrip(providers);
 
     const enabledProviders = providers.filter((p) => p.enabled);
-    const doneCount = enabledProviders.filter((p) =>
-      ["success", "already_done"].includes(p.today_record?.status)
-    ).length;
+    let totalUnits = 0;
+    let doneUnits = 0;
+    enabledProviders.forEach((p) => {
+      if (p.accounts && p.accounts.length > 0) {
+        totalUnits += Number(p.enabled_account_count) || 0;
+        doneUnits += Number(p.done_account_count) || 0;
+      } else {
+        totalUnits += 1;
+        if (["success", "already_done"].includes(p.today_record?.status)) {
+          doneUnits += 1;
+        }
+      }
+    });
     const progressEl = $("#metric-today-progress");
     if (progressEl) {
-      progressEl.textContent = `${doneCount} / ${enabledProviders.length}`;
+      progressEl.textContent = `${doneUnits} / ${totalUnits}`;
     }
     const progressBar = $("#metric-progress-bar");
     if (progressBar) {
-      const pct = enabledProviders.length
-        ? Math.round((doneCount / enabledProviders.length) * 100)
-        : 0;
+      const pct = totalUnits ? Math.round((doneUnits / totalUnits) * 100) : 0;
       progressBar.style.width = `${pct}%`;
-      progressBar.classList.toggle("is-complete", enabledProviders.length > 0 && pct === 100);
+      progressBar.classList.toggle("is-complete", totalUnits > 0 && pct === 100);
     }
     const compChip = $("#metric-completion-chip");
     if (compChip) {
       compChip.textContent = !enabledProviders.length
         ? "暂无启用工具"
-        : doneCount === enabledProviders.length
-          ? "全部就绪"
-          : `待签 ${enabledProviders.length - doneCount} 项`;
+        : !totalUnits
+          ? "暂无启用账号"
+          : doneUnits === totalUnits
+            ? "全部就绪"
+            : `待签 ${totalUnits - doneUnits} 项`;
     }
 
     if (data.schedule) {
@@ -312,14 +360,23 @@ export async function loadOverview(silent = false) {
     if (grid) {
       grid.innerHTML = providers
         .map((p) => {
+          const accounts = p.accounts || [];
+          const hasAccounts = accounts.length > 0;
           const todayRec = p.today_record;
           const rec = p.latest_record;
           const msg =
             todayRec?.message ||
-            (rec ? `最近记录 (${rec.biz_date})：${rec.message}` : "今日尚未执行签到");
+            (hasAccounts
+              ? `已配置 ${accounts.length} 个账号（启用 ${p.enabled_account_count ?? 0} 个）`
+              : rec
+                ? `最近记录 (${rec.biz_date})：${rec.message}`
+                : "今日尚未执行签到");
           const lastStatus = todayRec?.last_status || todayRec?.status;
           const isDone = ["success", "already_done"].includes(todayRec?.status);
-          const needsAuth = !isDone && ["auth_expired", "needs_manual"].includes(lastStatus);
+          const needsAuth =
+            !hasAccounts &&
+            !isDone &&
+            ["auth_expired", "needs_manual"].includes(lastStatus);
           const needsClient =
             !isDone &&
             ["auth_expired", "needs_manual", "schema_changed", "unavailable"].includes(
@@ -336,6 +393,41 @@ export async function loadOverview(silent = false) {
           const authPrimary = needsAuth && p.supports_browser_auth;
           const configPrimary = needsAuth && !p.supports_browser_auth;
           const runPrimary = !isDone && !authPrimary && !configPrimary;
+
+          const accountsHtml = hasAccounts
+            ? `<div class="provider-accounts-list">${accounts
+                .map((acc) => {
+                  const aid = escapeHtml(acc.account_id);
+                  const accToday = acc.today_record;
+                  const accLast = accToday?.last_status || accToday?.status;
+                  const accRunning = runningAccountIds.has(acc.account_id);
+                  const accPill = statusPill(
+                    accRunning ? "running" : accToday?.status
+                  );
+                  const needAccAuth =
+                    !acc.has_session ||
+                    ["auth_expired", "needs_manual"].includes(accLast);
+                  return `
+                    <div class="provider-account-row" data-account-row="${aid}">
+                      <div class="provider-account-info">
+                        <span class="provider-account-name" title="${escapeHtml(acc.name)}">${escapeHtml(acc.name)}</span>
+                        ${acc.account_label ? `<span class="provider-account-uid">${escapeHtml(acc.account_label)}</span>` : ""}
+                        ${acc.enabled ? "" : `<span class="provider-disabled-note">已停用</span>`}
+                      </div>
+                      <div class="provider-account-actions">
+                        ${accPill}
+                        ${
+                          needAccAuth && p.supports_browser_auth
+                            ? `<button type="button" class="btn btn-secondary btn-xs" data-auth-browser="${pid}" data-account-id="${aid}">授权</button>`
+                            : ""
+                        }
+                        <button type="button" class="btn btn-ghost btn-xs" data-run-provider="${pid}" data-account-id="${aid}">签到</button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("")}</div>`
+            : "";
 
           return `
             <article class="provider-card ${p.enabled ? "" : "disabled-card"}" data-provider-card="${pid}">
@@ -357,6 +449,7 @@ export async function loadOverview(silent = false) {
               </div>
 
               <p class="provider-msg">${escapeHtml(msg)}</p>
+              ${accountsHtml}
 
               <div class="provider-actions">
                 ${
@@ -369,13 +462,13 @@ export async function loadOverview(silent = false) {
                     ? `<button type="button" class="btn btn-primary btn-sm" data-open-config="${pid}">去配置凭据</button>`
                     : ""
                 }
-                <button type="button" class="btn ${runPrimary ? "btn-primary" : "btn-secondary"} btn-sm" data-run-provider="${pid}">立即签到</button>
+                <button type="button" class="btn ${runPrimary ? "btn-primary" : "btn-secondary"} btn-sm" data-run-provider="${pid}">${hasAccounts ? "全部签到" : "立即签到"}</button>
                 <details class="more-menu">
                   <summary class="btn btn-ghost btn-sm more-trigger" aria-label="更多操作" title="更多操作">⋯</summary>
                   <div class="more-menu-list">
                     <button type="button" class="more-menu-item" data-dry-provider="${pid}">预检（不提交签到）</button>
                     ${
-                      p.supports_browser_auth && !authPrimary
+                      p.supports_browser_auth && !authPrimary && !hasAccounts
                         ? `<button type="button" class="more-menu-item" data-auth-browser="${pid}">浏览器授权</button>`
                         : ""
                     }
@@ -384,7 +477,7 @@ export async function loadOverview(silent = false) {
                         ? `<button type="button" class="more-menu-item" data-launch-provider="${pid}">打开客户端</button>`
                         : ""
                     }
-                    <button type="button" class="more-menu-item" data-open-config="${pid}">工具配置与体检</button>
+                    <button type="button" class="more-menu-item" data-open-config="${pid}">${hasAccounts ? "管理账号与配置" : "工具配置与体检"}</button>
                   </div>
                 </details>
               </div>
@@ -504,7 +597,12 @@ async function showRunBusyHint(sessionId) {
   showBanner(hint, true);
 }
 
-async function triggerRun(providerIds = null, dryRun = false, triggerButton = null) {
+async function triggerRun(
+  providerIds = null,
+  dryRun = false,
+  triggerButton = null,
+  accountIds = null
+) {
   const ids =
     providerIds == null
       ? null
@@ -530,10 +628,24 @@ async function triggerRun(providerIds = null, dryRun = false, triggerButton = nu
     ? ids
     : appState.providers.filter((p) => p.enabled).map((p) => p.provider_id);
   activeTargets.forEach((id) => runningProviderIds.add(id));
+  if (accountIds?.length) {
+    accountIds.forEach((aid) => runningAccountIds.add(aid));
+  } else {
+    activeTargets.forEach((pid) => {
+      const p = appState.providers.find((item) => item.provider_id === pid);
+      (p?.accounts || []).forEach((acc) => {
+        if (acc.enabled) runningAccountIds.add(acc.account_id);
+      });
+    });
+  }
   updateRunningCardPills();
   setRunButtonsBusy(true);
 
-  const targetLabel = ids ? `${ids.length} 个工具` : "全部已启用工具";
+  const targetLabel = accountIds?.length
+    ? `${accountIds.length} 个账号`
+    : ids
+      ? `${ids.length} 个工具`
+      : "全部已启用工具";
   openLiveDrawer(dryRun ? `正在预检（${targetLabel}）` : `正在执行签到（${targetLabel}）`);
 
   let es = null;
@@ -542,9 +654,13 @@ async function triggerRun(providerIds = null, dryRun = false, triggerButton = nu
       "info",
       `[${new Date().toLocaleTimeString("zh-CN", { hour12: false })}] 开始任务（${targetLabel}）${dryRun ? " [Dry-Run]" : ""}...`
     );
+    const runPayload = { provider_ids: ids, dry_run: dryRun };
+    if (accountIds?.length) {
+      runPayload.account_ids = accountIds;
+    }
     const { run_id } = await apiFetch("/api/runs", {
       method: "POST",
-      body: JSON.stringify({ provider_ids: ids, dry_run: dryRun }),
+      body: JSON.stringify(runPayload),
     });
 
     es = new EventSource(`/api/runs/${encodeURIComponent(run_id)}/stream`, {
@@ -619,7 +735,11 @@ export async function launchClient(providerId) {
   }
 }
 
-export async function authBrowser(providerId, triggerButton = null) {
+export async function authBrowser(
+  providerId,
+  triggerButton = null,
+  accountId = null
+) {
   if (appState.authBusy) {
     showBanner("浏览器授权正在进行中，请先完成当前登录。", true);
     return;
@@ -638,9 +758,13 @@ export async function authBrowser(providerId, triggerButton = null) {
   }
   showBanner("已打开 Microsoft Edge，请完成登录，最长等待约 3 分钟...");
   try {
-    const start = await apiFetch(`/api/providers/${encodeURIComponent(providerId)}/auth-browser`, {
-      method: "POST",
-    });
+    const start = await apiFetch(
+      `/api/providers/${encodeURIComponent(providerId)}/auth-browser`,
+      {
+        method: "POST",
+        body: JSON.stringify(accountId ? { account_id: accountId } : {}),
+      }
+    );
     if (start.status === "success") {
       showBanner(start.message);
       loadOverview();
@@ -692,7 +816,13 @@ export function initOverview(userCallbacks = {}) {
   $("#tab-overview")?.addEventListener("click", (ev) => {
     const runBtn = ev.target.closest("[data-run-provider]");
     if (runBtn) {
-      triggerRun(runBtn.dataset.runProvider, false, runBtn);
+      const accountId = runBtn.dataset.accountId || null;
+      triggerRun(
+        runBtn.dataset.runProvider,
+        false,
+        runBtn,
+        accountId ? [accountId] : null
+      );
       return;
     }
     const dryBtn = ev.target.closest("[data-dry-provider]");
@@ -702,7 +832,11 @@ export function initOverview(userCallbacks = {}) {
     }
     const authBtn = ev.target.closest("[data-auth-browser]");
     if (authBtn) {
-      authBrowser(authBtn.dataset.authBrowser, authBtn);
+      authBrowser(
+        authBtn.dataset.authBrowser,
+        authBtn,
+        authBtn.dataset.accountId || null
+      );
       return;
     }
     const launchBtn = ev.target.closest("[data-launch-provider]");

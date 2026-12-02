@@ -175,7 +175,8 @@ initSettings({
       loadActiveAuditTab();
     }
   },
-  onAuthBrowser: (providerId, btn) => authBrowser(providerId, btn),
+  onAuthBrowser: (providerId, btn, accountId = null) =>
+    authBrowser(providerId, btn, accountId),
   onLaunchClient: (providerId) => launchClient(providerId),
 });
 

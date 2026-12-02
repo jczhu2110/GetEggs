@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,15 +23,21 @@ from pydantic import BaseModel, field_validator
 
 from geteggs import __version__
 from geteggs.core.config import (
+    get_provider_accounts_dir,
     get_qoder_pat_path,
+    get_workbuddy_account_state_path,
     today_biz_date,
+    validate_account_id,
     validate_local_file_path,
     validate_provider_base_url,
 )
 from geteggs.core.lock import RunLockBusyError, acquire_run_lock, is_lock_busy
 from geteggs.core.models import (
+    DoctorResult,
     GlobalSettings,
     LogEvent,
+    ProviderAccount,
+    ProviderConfig,
     TriggerType,
     validate_hhmm,
 )
@@ -39,8 +45,9 @@ from geteggs.core.runner import CheckinRunner
 from geteggs.core.secure_store import save_secure_json
 from geteggs.core.storage import Storage
 from geteggs.notifiers.windows_toast import WindowsToastNotifier
-from geteggs.providers.base import BaseProvider
+from geteggs.providers.base import BaseProvider, mask_secret
 from geteggs.providers.registry import list_providers
+from geteggs.providers.workbuddy_browser import hash_uid, parse_storage_state
 from geteggs.scheduler.windows import (
     get_schedule_status,
     install_schedule,
@@ -54,6 +61,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 class TriggerRunRequest(BaseModel):
     provider_id: Optional[str] = None
     provider_ids: Optional[list[str]] = None
+    account_ids: Optional[list[str]] = None
     dry_run: bool = False
 
 
@@ -68,6 +76,7 @@ class ProviderConfigUpdateRequest(BaseModel):
     browser_state_path: Optional[str] = None
     base_url: Optional[str] = None
     allow_token_refresh: Optional[bool] = None
+    account_interval_seconds: Optional[int] = None
 
     @field_validator("earliest_time")
     @classmethod
@@ -91,6 +100,37 @@ class ProviderConfigUpdateRequest(BaseModel):
         if not 0 <= value <= 120:
             raise ValueError("Provider 随机抖动窗口必须在 0-120 分钟之间。")
         return value
+
+    @field_validator("account_interval_seconds")
+    @classmethod
+    def _validate_account_interval(cls, value: Optional[int]) -> Optional[int]:
+        if value is None:
+            return value
+        if not 0 <= value <= 60:
+            raise ValueError("多账号签到间隔必须在 0-60 秒之间。")
+        return value
+
+
+class BrowserAuthRequest(BaseModel):
+    account_id: Optional[str] = None
+
+
+class AccountCreateRequest(BaseModel):
+    name: str
+    enabled: bool = True
+    base_url: Optional[str] = None
+
+
+class AccountUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    enabled: Optional[bool] = None
+    base_url: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+class ImportLegacyAccountRequest(BaseModel):
+    name: str = "默认账号"
+    enabled: bool = True
 
 
 class MaintenanceCleanupRequest(BaseModel):
@@ -174,6 +214,7 @@ class ActiveRunState:
 @dataclass
 class AuthTaskState:
     provider_id: str
+    account_id: Optional[str] = None
     status: str = "running"
     message: str = "正在等待浏览器登录..."
     started_at: float = field(default_factory=time.monotonic)
@@ -217,6 +258,130 @@ def create_app(
         if not hasattr(provider, "pat_status"):
             raise HTTPException(status_code=404, detail="Qoder 插件不支持 PAT 配置。")
         return provider
+
+    def resolve_multi_account_provider(provider_id: str) -> BaseProvider:
+        try:
+            provider = resolve_provider(provider_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not getattr(provider, "supports_multi_account", False):
+            raise HTTPException(
+                status_code=400, detail=f"{provider.display_name} 暂不支持多账号管理。"
+            )
+        return provider
+
+    def account_session_exists(provider_id: str, account_id: str) -> bool:
+        if provider_id == "workbuddy":
+            return parse_storage_state(get_workbuddy_account_state_path(account_id)) is not None
+        return False
+
+    def build_account_views(
+        provider: BaseProvider, cfg: ProviderConfig, settings: GlobalSettings
+    ) -> list[dict[str, Any]]:
+        if not getattr(provider, "supports_multi_account", False):
+            return []
+        accounts = app_storage.list_provider_accounts(provider.id)
+        if not accounts:
+            return []
+        provider_biz_date = provider.business_date(cfg, settings.timezone)
+        views: list[dict[str, Any]] = []
+        for acc in accounts:
+            today_rec = app_storage.get_today_summary(
+                provider.id, provider_biz_date, account_id=acc.account_id
+            )
+            latest_rec = app_storage.get_latest_record(
+                provider.id, account_id=acc.account_id
+            )
+            views.append(
+                {
+                    **acc.model_dump(),
+                    "has_session": account_session_exists(provider.id, acc.account_id),
+                    "today_record": today_rec,
+                    "latest_record": latest_rec,
+                }
+            )
+        return views
+
+    def summarize_multi_account_today(
+        provider: BaseProvider,
+        accounts_view: list[dict[str, Any]],
+        provider_biz_date: str,
+    ) -> tuple[Optional[dict[str, Any]], int, int]:
+        enabled_accounts = [a for a in accounts_view if a["enabled"]]
+        enabled_count = len(enabled_accounts)
+        done_count = sum(
+            1
+            for a in enabled_accounts
+            if a["today_record"] and a["today_record"].get("ok")
+        )
+        pool = enabled_accounts if enabled_count > 0 else accounts_view
+        with_records = [a for a in pool if a["today_record"]]
+        if not with_records:
+            return None, enabled_count, done_count
+        pool_total = len(pool)
+        pool_done = sum(1 for a in with_records if a["today_record"].get("ok"))
+        latest_updated = max(
+            (str(a["today_record"].get("updated_at") or "") for a in with_records),
+            default=None,
+        )
+        if pool_total > 0 and pool_done == pool_total:
+            all_already = all(
+                a["today_record"].get("status") == "already_done" for a in with_records
+            )
+            status_val = "already_done" if all_already else "success"
+            return (
+                {
+                    "provider_id": provider.id,
+                    "biz_date": provider_biz_date,
+                    "status": status_val,
+                    "ok": True,
+                    "message": f"全部 {pool_total} 个账号今日已完成签到。",
+                    "last_status": status_val,
+                    "record_count": len(with_records),
+                    "updated_at": latest_updated,
+                },
+                enabled_count,
+                done_count,
+            )
+        bad_records = [
+            a["today_record"]
+            for a in pool
+            if a["today_record"] and not a["today_record"].get("ok")
+        ]
+        if bad_records:
+            bad_status = str(
+                bad_records[0].get("last_status")
+                or bad_records[0].get("status")
+                or "failed"
+            )
+            return (
+                {
+                    "provider_id": provider.id,
+                    "biz_date": provider_biz_date,
+                    "status": bad_status,
+                    "ok": False,
+                    "message": f"今日已签 {pool_done}/{pool_total}，{len(bad_records)} 个账号需关注。",
+                    "last_status": bad_status,
+                    "record_count": len(with_records),
+                    "updated_at": latest_updated,
+                },
+                enabled_count,
+                done_count,
+            )
+        return (
+            {
+                "provider_id": provider.id,
+                "biz_date": provider_biz_date,
+                "status": "pending",
+                "ok": False,
+                "message": f"今日已签 {pool_done}/{pool_total}，仍有 {pool_total - pool_done} 个账号待签。",
+                "last_status": "pending",
+                "record_count": len(with_records),
+                "updated_at": latest_updated,
+            },
+            enabled_count,
+            done_count,
+        )
 
     def prune_active_runs() -> None:
         finished = [state for state in active_runs.values() if state.finished]
@@ -386,8 +551,27 @@ def create_app(
                 # Align the card with the provider's own business day (Qoder resets
                 # at 10:00), so early-morning runs show the previous business day.
                 provider_biz_date = provider.business_date(cfg, settings.timezone)
-                today_rec = app_storage.get_today_summary(provider.id, provider_biz_date)
+                accounts_view = build_account_views(provider, cfg, settings)
+                if accounts_view:
+                    today_rec, enabled_acc_count, done_acc_count = (
+                        summarize_multi_account_today(
+                            provider, accounts_view, provider_biz_date
+                        )
+                    )
+                else:
+                    today_rec = app_storage.get_today_summary(
+                        provider.id, provider_biz_date
+                    )
+                    enabled_acc_count = 1 if cfg.enabled else 0
+                    done_acc_count = (
+                        1 if (cfg.enabled and today_rec and today_rec.get("ok")) else 0
+                    )
                 latest_rec = app_storage.get_latest_record(provider.id)
+                has_legacy = (
+                    provider.has_legacy_browser_state(cfg)
+                    if hasattr(provider, "has_legacy_browser_state")
+                    else False
+                )
 
                 cards.append(
                     {
@@ -400,9 +584,16 @@ def create_app(
                         "extra": cfg.extra,
                         "client_installed": provider.detect_client_exe(cfg) is not None,
                         "supports_browser_auth": provider.supports_browser_auth,
+                        "supports_multi_account": bool(
+                            getattr(provider, "supports_multi_account", False)
+                        ),
                         "fixed_business_day_start": provider.fixed_business_day_start,
                         "today_record": today_rec,
                         "latest_record": latest_rec,
+                        "accounts": accounts_view,
+                        "enabled_account_count": enabled_acc_count,
+                        "done_account_count": done_acc_count,
+                        "has_legacy_browser_state": has_legacy,
                     }
                 )
 
@@ -417,7 +608,29 @@ def create_app(
         return await run_in_threadpool(_build_overview)
 
     @app.post("/api/doctor", dependencies=[Depends(require_auth)])
-    async def api_doctor(provider_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
+    async def api_doctor(
+        provider_id: Optional[str] = Query(default=None),
+        account_id: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        if account_id is not None:
+            if not provider_id:
+                raise HTTPException(
+                    status_code=400, detail="指定 account_id 时必须同时提供 provider_id。"
+                )
+            p = resolve_multi_account_provider(provider_id)
+            try:
+                safe_aid = validate_account_id(account_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            account = await run_in_threadpool(
+                app_storage.get_provider_account, p.id, safe_aid
+            )
+            if not account:
+                raise HTTPException(status_code=404, detail=f"未找到账号: {safe_aid}")
+            cfg = await run_in_threadpool(app_storage.get_provider_config, p.id)
+            res = await p.doctor(cfg, account=account)
+            return {"results": [res.model_dump()]}
+
         if provider_id:
             try:
                 providers = [resolve_provider(provider_id)]
@@ -425,9 +638,41 @@ def create_app(
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
         else:
             providers = app_providers
-        results = []
+        results: list[dict[str, Any]] = []
         for p in providers:
-            cfg = app_storage.get_provider_config(p.id)
+            cfg = await run_in_threadpool(app_storage.get_provider_config, p.id)
+            if getattr(p, "supports_multi_account", False):
+                accounts = await run_in_threadpool(
+                    app_storage.list_provider_accounts, p.id
+                )
+                if accounts:
+                    acc_results = []
+                    for acc in accounts:
+                        acc_results.append(await p.doctor(cfg, account=acc))
+                    ready_count = sum(1 for r in acc_results if r.healthy)
+                    exe_path = p.detect_client_exe(cfg)
+                    summary_res = DoctorResult(
+                        provider_id=p.id,
+                        display_name=p.display_name,
+                        client_installed=exe_path is not None,
+                        client_exe_path=exe_path,
+                        auth_file_found=ready_count > 0,
+                        auth_file_path=str(get_provider_accounts_dir(p.id)),
+                        auth_readable=ready_count == len(accounts),
+                        account_label=f"{len(accounts)} 个账号",
+                        healthy=ready_count == len(accounts),
+                        message=(
+                            f"已配置 {len(accounts)} 个账号，{ready_count}/{len(accounts)} 个已就绪。"
+                        ),
+                        details={
+                            "auth_mode": "multi_account",
+                            "account_count": len(accounts),
+                            "ready_count": ready_count,
+                        },
+                    ).model_dump()
+                    summary_res["accounts"] = [r.model_dump() for r in acc_results]
+                    results.append(summary_res)
+                    continue
             res = await p.doctor(cfg)
             results.append(res.model_dump())
         return {"results": results}
@@ -459,6 +704,40 @@ def create_app(
                 except KeyError as exc:
                     raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+        requested_account_ids: Optional[list[str]] = None
+        if req.account_ids is not None:
+            requested_account_ids = []
+            seen_acc: set[str] = set()
+            for raw_aid in req.account_ids:
+                try:
+                    aid = validate_account_id(raw_aid)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                if aid not in seen_acc:
+                    seen_acc.add(aid)
+                    requested_account_ids.append(aid)
+            if not requested_account_ids:
+                raise HTTPException(status_code=400, detail="请至少选择一个有效账号。")
+
+            def _resolve_available_accounts() -> set[str]:
+                found: set[str] = set()
+                for p in targets:
+                    if getattr(p, "supports_multi_account", False):
+                        found.update(
+                            a.account_id for a in app_storage.list_provider_accounts(p.id)
+                        )
+                return found
+
+            available_accounts = await run_in_threadpool(_resolve_available_accounts)
+            missing_aids = [
+                aid for aid in requested_account_ids if aid not in available_accounts
+            ]
+            if missing_aids:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"未找到指定的账号：{', '.join(missing_aids)}",
+                )
+
         run_id = uuid.uuid4().hex[:12]
         state = ActiveRunState(run_id=run_id)
         active_runs[run_id] = state
@@ -470,6 +749,7 @@ def create_app(
             try:
                 summary = await app_runner.run(
                     provider_ids=[p.id for p in targets] if requested_ids else None,
+                    account_ids=requested_account_ids,
                     providers_override=targets,
                     trigger_type=TriggerType.MANUAL_WEB,
                     missed_only=False,
@@ -557,6 +837,7 @@ def create_app(
     @app.get("/api/history", dependencies=[Depends(require_auth)])
     async def api_history(
         provider_id: Optional[str] = Query(default=None),
+        account_id: Optional[str] = Query(default=None),
         month: Optional[str] = Query(
             default=None, pattern=r"^\d{4}-(?:0[1-9]|1[0-2])$"
         ),
@@ -573,6 +854,7 @@ def create_app(
             month=month,
             offset=offset,
             biz_date=biz_date,
+            account_id=account_id or None,
         )
 
     @app.get("/api/notifications", dependencies=[Depends(require_auth)])
@@ -627,20 +909,32 @@ def create_app(
     @app.get("/api/settings", dependencies=[Depends(require_auth)])
     async def api_get_settings() -> dict[str, Any]:
         def _load() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            settings = app_storage.get_settings()
             providers = []
             for p in app_providers:
                 cfg = app_storage.get_provider_config(p.id)
+                accounts_view = build_account_views(p, cfg, settings)
+                has_legacy = (
+                    p.has_legacy_browser_state(cfg)
+                    if hasattr(p, "has_legacy_browser_state")
+                    else False
+                )
                 providers.append(
                     {
                         "provider_id": p.id,
                         "display_name": p.display_name,
                         "description": p.description,
                         "supports_browser_auth": p.supports_browser_auth,
+                        "supports_multi_account": bool(
+                            getattr(p, "supports_multi_account", False)
+                        ),
                         "fixed_business_day_start": p.fixed_business_day_start,
+                        "accounts": accounts_view,
+                        "has_legacy_browser_state": has_legacy,
                         **cfg.model_dump(),
                     }
                 )
-            return app_storage.get_settings().model_dump(), providers
+            return settings.model_dump(), providers
 
         global_cfg, providers = await run_in_threadpool(_load)
         return {
@@ -722,10 +1016,208 @@ def create_app(
                     extra.pop("base_url", None)
             if req.allow_token_refresh is not None:
                 extra["allow_token_refresh"] = bool(req.allow_token_refresh)
+            if req.account_interval_seconds is not None:
+                extra["account_interval_seconds"] = int(req.account_interval_seconds)
+            elif "account_interval_seconds" in req.model_fields_set:
+                extra.pop("account_interval_seconds", None)
             cfg.extra = extra
 
             saved = await run_in_threadpool(app_storage.save_provider_config, cfg)
             return {"provider": saved.model_dump()}
+
+    @app.get(
+        "/api/providers/{provider_id}/accounts",
+        dependencies=[Depends(require_auth)],
+    )
+    async def api_list_accounts(provider_id: str) -> dict[str, Any]:
+        provider = resolve_multi_account_provider(provider_id)
+
+        def _load() -> dict[str, Any]:
+            settings = app_storage.get_settings()
+            cfg = app_storage.get_provider_config(provider.id)
+            accounts_view = build_account_views(provider, cfg, settings)
+            has_legacy = (
+                provider.has_legacy_browser_state(cfg)
+                if hasattr(provider, "has_legacy_browser_state")
+                else False
+            )
+            return {
+                "provider_id": provider.id,
+                "accounts": accounts_view,
+                "has_legacy_browser_state": has_legacy,
+            }
+
+        return await run_in_threadpool(_load)
+
+    @app.post(
+        "/api/providers/{provider_id}/accounts",
+        dependencies=[Depends(require_auth)],
+    )
+    async def api_create_account(
+        provider_id: str, req: AccountCreateRequest
+    ) -> dict[str, Any]:
+        provider = resolve_multi_account_provider(provider_id)
+        cleaned_url: Optional[str] = None
+        if req.base_url is not None and req.base_url.strip():
+            try:
+                cleaned_url = validate_provider_base_url(provider.id, req.base_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        async with config_lock:
+            try:
+                account = await run_in_threadpool(
+                    app_storage.create_provider_account,
+                    provider.id,
+                    req.name,
+                    enabled=req.enabled,
+                    base_url=cleaned_url,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return {
+                "ok": True,
+                "account": {
+                    **account.model_dump(),
+                    "has_session": account_session_exists(provider.id, account.account_id),
+                },
+            }
+
+    @app.post(
+        "/api/providers/{provider_id}/accounts/import-legacy",
+        dependencies=[Depends(require_auth)],
+    )
+    async def api_import_legacy_account(
+        provider_id: str,
+        req: Optional[ImportLegacyAccountRequest] = Body(default=None),
+    ) -> dict[str, Any]:
+        provider = resolve_multi_account_provider(provider_id)
+        if not hasattr(provider, "import_legacy_browser_state"):
+            raise HTTPException(status_code=400, detail="当前插件不支持导入旧版会话。")
+        body = req or ImportLegacyAccountRequest()
+
+        async with config_lock:
+            def _do_import() -> tuple[bool, str, Optional[ProviderAccount]]:
+                cfg = app_storage.get_provider_config(provider.id)
+                acc = app_storage.create_provider_account(
+                    provider.id, body.name, enabled=body.enabled
+                )
+                ok, msg, parsed = provider.import_legacy_browser_state(
+                    cfg, acc.account_id
+                )
+                if not ok:
+                    app_storage.delete_provider_account(provider.id, acc.account_id)
+                    return False, msg, None
+                uid = (parsed or {}).get("uid")
+                label = mask_secret(uid)
+                uid_h = hash_uid(uid)
+                updated = app_storage.update_provider_account(
+                    provider.id,
+                    acc.account_id,
+                    account_label=label,
+                    uid_hash=uid_h,
+                )
+                return True, msg, updated or acc
+
+            try:
+                ok, msg, account = await run_in_threadpool(_do_import)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if not ok or account is None:
+                raise HTTPException(status_code=400, detail=msg)
+            return {
+                "ok": True,
+                "message": msg,
+                "account": {
+                    **account.model_dump(),
+                    "has_session": account_session_exists(provider.id, account.account_id),
+                },
+            }
+
+    @app.put(
+        "/api/providers/{provider_id}/accounts/{account_id}",
+        dependencies=[Depends(require_auth)],
+    )
+    async def api_update_account(
+        provider_id: str, account_id: str, req: AccountUpdateRequest
+    ) -> dict[str, Any]:
+        provider = resolve_multi_account_provider(provider_id)
+        try:
+            safe_aid = validate_account_id(account_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        updates: dict[str, Any] = {}
+        if req.name is not None:
+            updates["name"] = req.name
+        if req.enabled is not None:
+            updates["enabled"] = bool(req.enabled)
+        if req.sort_order is not None:
+            updates["sort_order"] = int(req.sort_order)
+        if req.base_url is not None:
+            if req.base_url.strip():
+                try:
+                    updates["base_url"] = validate_provider_base_url(
+                        provider.id, req.base_url
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+            else:
+                updates["base_url"] = None
+
+        async with config_lock:
+            try:
+                updated = await run_in_threadpool(
+                    lambda: app_storage.update_provider_account(
+                        provider.id, safe_aid, **updates
+                    )
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if not updated:
+                raise HTTPException(status_code=404, detail=f"未找到账号: {safe_aid}")
+            return {
+                "ok": True,
+                "account": {
+                    **updated.model_dump(),
+                    "has_session": account_session_exists(provider.id, safe_aid),
+                },
+            }
+
+    @app.delete(
+        "/api/providers/{provider_id}/accounts/{account_id}",
+        dependencies=[Depends(require_auth)],
+    )
+    async def api_delete_account(provider_id: str, account_id: str) -> dict[str, Any]:
+        provider = resolve_multi_account_provider(provider_id)
+        try:
+            safe_aid = validate_account_id(account_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        async with config_lock:
+            if any(not state.finished for state in active_runs.values()) or await run_in_threadpool(
+                runner_lock_busy
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="已有签到任务正在执行，请等待完成后再删除账号。",
+                )
+            auth_state = auth_tasks.get(provider.id)
+            if auth_state and auth_state.status == "running":
+                raise HTTPException(
+                    status_code=409,
+                    detail="浏览器授权正在进行中，请等待完成后再删除账号。",
+                )
+            deleted = await run_in_threadpool(
+                app_storage.delete_provider_account, provider.id, safe_aid
+            )
+            if not deleted:
+                raise HTTPException(status_code=404, detail=f"未找到账号: {safe_aid}")
+            if provider.id == "workbuddy":
+                state_path = get_workbuddy_account_state_path(safe_aid)
+                await run_in_threadpool(state_path.unlink, True)
+            return {"ok": True, "account_id": safe_aid}
 
     @app.get(
         "/api/providers/qoder/pat/status", dependencies=[Depends(require_auth)]
@@ -802,7 +1294,10 @@ def create_app(
         return {"ok": True, "message": msg}
 
     @app.post("/api/providers/{provider_id}/auth-browser", dependencies=[Depends(require_auth)])
-    async def api_auth_browser(provider_id: str) -> dict[str, Any]:
+    async def api_auth_browser(
+        provider_id: str,
+        req: Optional[BrowserAuthRequest] = Body(default=None),
+    ) -> dict[str, Any]:
         if shutting_down:
             raise HTTPException(
                 status_code=503, detail="本地 Web 服务正在关闭，无法启动浏览器授权。"
@@ -817,35 +1312,100 @@ def create_app(
                 detail=f"{provider.display_name} 暂不支持受控浏览器授权。",
             )
 
-        existing = auth_tasks.get(provider_id)
-        if existing and existing.status == "running":
+        async with config_lock:
+            target_account: Optional[ProviderAccount] = None
+            target_account_id: Optional[str] = None
+            if req and req.account_id:
+                if not getattr(provider, "supports_multi_account", False):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"{provider.display_name} 暂不支持按账号授权。",
+                    )
+                try:
+                    target_account_id = validate_account_id(req.account_id)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                target_account = await run_in_threadpool(
+                    app_storage.get_provider_account, provider_id, target_account_id
+                )
+                if not target_account:
+                    raise HTTPException(
+                        status_code=404, detail=f"未找到账号: {target_account_id}"
+                    )
+
+            existing = auth_tasks.get(provider_id)
+            if existing and existing.status == "running":
+                if existing.account_id != target_account_id:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="当前已有其他浏览器授权窗口正在等待登录，请先完成或关闭后再试。",
+                    )
+                return {
+                    "ok": True,
+                    "status": "running",
+                    "account_id": existing.account_id,
+                    "message": existing.message,
+                }
+
+            cfg = await run_in_threadpool(app_storage.get_provider_config, provider_id)
+            state = AuthTaskState(provider_id=provider_id, account_id=target_account_id)
+            auth_tasks[provider_id] = state
+
+            async def _run() -> None:
+                try:
+                    if target_account is not None:
+                        ok, msg = await provider.authorize_browser(
+                            cfg, account=target_account
+                        )
+                        if ok and provider_id == "workbuddy":
+                            def _sync_meta() -> Optional[str]:
+                                state_path = get_workbuddy_account_state_path(
+                                    target_account.account_id
+                                )
+                                parsed = parse_storage_state(state_path)
+                                uid = (parsed or {}).get("uid")
+                                label = mask_secret(uid)
+                                uid_h = hash_uid(uid)
+                                dup_name: Optional[str] = None
+                                if uid_h:
+                                    for other in app_storage.list_provider_accounts(provider_id):
+                                        if (
+                                            other.account_id != target_account.account_id
+                                            and other.uid_hash == uid_h
+                                        ):
+                                            dup_name = other.name
+                                            break
+                                app_storage.update_provider_account(
+                                    provider_id,
+                                    target_account.account_id,
+                                    account_label=label,
+                                    uid_hash=uid_h,
+                                )
+                                return dup_name
+
+                            dup_name = await run_in_threadpool(_sync_meta)
+                            if dup_name:
+                                msg = (
+                                    f"{msg}（注意：检测到该账号 UID 与「{dup_name}」相同，"
+                                    "请确认未重复绑定同一账号）"
+                                )
+                    else:
+                        ok, msg = await provider.authorize_browser(cfg)
+                    state.status = "success" if ok else "error"
+                    state.message = msg
+                except Exception as exc:  # noqa: BLE001
+                    state.status = "error"
+                    state.message = f"浏览器授权异常：{exc}"
+                finally:
+                    state.finished_at = time.monotonic()
+
+            state.task = asyncio.create_task(_run())
             return {
                 "ok": True,
                 "status": "running",
-                "message": existing.message,
+                "account_id": target_account_id,
+                "message": "已打开 Microsoft Edge，请在弹出窗口中完成登录。",
             }
-
-        cfg = await run_in_threadpool(app_storage.get_provider_config, provider_id)
-        state = AuthTaskState(provider_id=provider_id)
-        auth_tasks[provider_id] = state
-
-        async def _run() -> None:
-            try:
-                ok, msg = await provider.authorize_browser(cfg)
-                state.status = "success" if ok else "error"
-                state.message = msg
-            except Exception as exc:  # noqa: BLE001
-                state.status = "error"
-                state.message = f"浏览器授权异常：{exc}"
-            finally:
-                state.finished_at = time.monotonic()
-
-        state.task = asyncio.create_task(_run())
-        return {
-            "ok": True,
-            "status": "running",
-            "message": "已打开 Microsoft Edge，请在弹出窗口中完成登录。",
-        }
 
     @app.get(
         "/api/providers/{provider_id}/auth-browser/status",
@@ -860,11 +1420,13 @@ def create_app(
         if not state:
             return {
                 "provider_id": provider_id,
+                "account_id": None,
                 "status": "idle",
                 "message": "尚未开始浏览器授权。",
             }
         return {
             "provider_id": provider_id,
+            "account_id": state.account_id,
             "status": state.status,
             "message": state.message,
         }
@@ -904,9 +1466,14 @@ def create_app(
             def _load_schedule_args() -> tuple[str, int]:
                 settings = app_storage.get_settings()
                 configs = [app_storage.get_provider_config(p.id) for p in app_providers]
+                account_counts = app_storage.get_enabled_account_counts(
+                    [p.id for p in app_providers]
+                )
                 return (
                     settings.schedule_time,
-                    CheckinRunner.estimate_task_timeout_minutes(settings, configs),
+                    CheckinRunner.estimate_task_timeout_minutes(
+                        settings, configs, account_counts=account_counts
+                    ),
                 )
 
             schedule_time, timeout_minutes = await run_in_threadpool(

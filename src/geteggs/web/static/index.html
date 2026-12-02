@@ -145,6 +145,9 @@
             <select id="history-provider" class="input input-sm" aria-label="按工具筛选">
               <option value="">全部工具</option>
             </select>
+            <select id="history-account" class="input input-sm" aria-label="按账号筛选" hidden>
+              <option value="">全部账号</option>
+            </select>
             <div class="month-stepper">
               <button type="button" id="btn-prev-month" class="btn btn-secondary btn-icon" title="上个月" aria-label="上个月">‹</button>
               <input id="history-month" type="month" class="input input-sm" aria-label="选择月份" />
@@ -162,6 +165,7 @@
             <div id="calendar-grid" class="calendar-grid"></div>
             <div class="calendar-legend">
               <span><i class="legend-dot ok"></i> 已完成</span>
+              <span><i class="legend-dot warn"></i> 部分完成</span>
               <span><i class="legend-dot fail"></i> 异常</span>
               <span><i class="legend-dot today"></i> 今日</span>
               <span><i class="legend-dot future"></i> 未来</span>

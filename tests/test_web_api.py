@@ -1068,3 +1068,230 @@ def test_web_static_index_html_auth_guard_is_case_insensitive(
         assert client.get("/static/index.html").status_code == 401
         assert client.get("/static/INDEX.HTML").status_code == 401
         assert client.get("/static/Index.Html").status_code == 401
+
+
+def test_web_workbuddy_multi_account_crud_auth_runs_doctor_and_history(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from geteggs.core.config import get_workbuddy_account_state_path
+    from geteggs.core.secure_store import save_secure_json
+    from geteggs.providers.workbuddy import WorkBuddyProvider
+
+    _patch_schedule(monkeypatch)
+    monkeypatch.setenv("GETEGGS_HOME", str(tmp_path))
+
+    legacy_path = tmp_path / "workbuddy_browser_state.json"
+    save_secure_json(
+        legacy_path,
+        {
+            "cookies": [{"name": "sid", "value": "legacy_cookie", "domain": ".codebuddy.cn"}],
+            "origins": [
+                {
+                    "origin": "https://www.codebuddy.cn",
+                    "localStorage": [{"name": "uid", "value": "uid_alpha_999"}],
+                }
+            ],
+        },
+    )
+
+    async def fake_browser_auth(state_path: Path, *, login_url: str) -> tuple[bool, str]:
+        save_secure_json(
+            state_path,
+            {
+                "cookies": [{"name": "sid", "value": "new_cookie", "domain": ".codebuddy.cn"}],
+                "origins": [
+                    {
+                        "origin": "https://www.codebuddy.cn",
+                        "localStorage": [{"name": "uid", "value": "uid_alpha_999"}],
+                    }
+                ],
+            },
+        )
+        return True, "ok_saved"
+
+    async def fake_browser_checkin(state_path: Path, **_kwargs) -> dict:
+        return {
+            "authenticated": True,
+            "statusRes": {"status": 200, "data": {"code": 0, "data": {"checkedIn": False}}},
+            "checkinRes": {"status": 200, "data": {"code": 0, "data": {"rewardCredits": 100}}},
+        }
+
+    storage = Storage(tmp_path / "multi_web.db")
+    runner = CheckinRunner(
+        storage=storage, notifier=DummyNotifier(), lock_path=tmp_path / "run.lock"
+    )
+    wb_provider = WorkBuddyProvider(
+        browser_auth_fn=fake_browser_auth,
+        browser_checkin_fn=fake_browser_checkin,
+    )
+    app = create_app(
+        storage=storage,
+        runner=runner,
+        auth_enabled=False,
+        providers=[wb_provider],
+    )
+    with TestClient(app) as client:
+        # Invalid account creation & bad URL rejected (422).
+        assert (
+            client.post(
+                "/api/providers/workbuddy/accounts", json={"name": "   "}
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/providers/workbuddy/accounts",
+                json={"name": "BadUrl", "base_url": "https://evil.example"},
+            ).status_code
+            == 422
+        )
+
+        # Import legacy browser state into first account.
+        imp = client.post(
+            "/api/providers/workbuddy/accounts/import-legacy",
+            json={"name": "主号", "enabled": True},
+        )
+        assert imp.status_code == 200
+        acc1 = imp.json()["account"]
+        assert acc1["account_label"] == "uid***999"
+        assert acc1["has_session"] is True
+
+        # Create second account and authorize via browser (triggers duplicate UID notice).
+        created = client.post(
+            "/api/providers/workbuddy/accounts", json={"name": "小号", "enabled": True}
+        )
+        assert created.status_code == 200
+        acc2 = created.json()["account"]
+        assert acc2["has_session"] is False
+
+        auth_resp = client.post(
+            "/api/providers/workbuddy/auth-browser",
+            json={"account_id": acc2["account_id"]},
+        )
+        assert auth_resp.status_code == 200
+        assert auth_resp.json()["account_id"] == acc2["account_id"]
+
+        for _ in range(30):
+            st = client.get("/api/providers/workbuddy/auth-browser/status").json()
+            if st["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert st["status"] == "success"
+        assert "相同" in st["message"]
+
+        # Account interval config can be set and cleared.
+        cfg_set = client.put(
+            "/api/providers/workbuddy/config", json={"account_interval_seconds": 0}
+        )
+        assert cfg_set.status_code == 200
+        assert cfg_set.json()["provider"]["extra"]["account_interval_seconds"] == 0
+        cfg_clr = client.put(
+            "/api/providers/workbuddy/config", json={"account_interval_seconds": None}
+        )
+        assert cfg_clr.status_code == 200
+        assert "account_interval_seconds" not in cfg_clr.json()["provider"]["extra"]
+
+        # Doctor returns per-account breakdown with non-empty accounts directory path.
+        doc = client.post("/api/doctor?provider_id=workbuddy")
+        assert doc.status_code == 200
+        doc_item = doc.json()["results"][0]
+        assert doc_item["healthy"] is True
+        assert doc_item["auth_file_path"]
+        assert "workbuddy_accounts" in doc_item["auth_file_path"]
+        assert len(doc_item["accounts"]) == 2
+
+        # Duplicate account name must be rejected (422).
+        dup_create = client.post(
+            "/api/providers/workbuddy/accounts", json={"name": "主号"}
+        )
+        assert dup_create.status_code == 422
+
+        # Re-authorizing acc2 with a cookie-only session (no UID) clears stale account_label & uid_hash.
+        async def cookie_only_auth(state_path: Path, *, login_url: str) -> tuple[bool, str]:
+            save_secure_json(
+                state_path,
+                {
+                    "cookies": [{"name": "sid", "value": "cookie_only_val", "domain": ".codebuddy.cn"}],
+                    "origins": [{"origin": "https://www.codebuddy.cn", "localStorage": []}],
+                },
+            )
+            return True, "cookie_only_saved"
+
+        wb_provider._browser_auth_fn = cookie_only_auth
+        reauth = client.post(
+            "/api/providers/workbuddy/auth-browser",
+            json={"account_id": acc2["account_id"]},
+        )
+        assert reauth.status_code == 200
+        for _ in range(30):
+            st2 = client.get("/api/providers/workbuddy/auth-browser/status").json()
+            if st2["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert st2["status"] == "success"
+        refreshed_acc2 = storage.get_provider_account("workbuddy", acc2["account_id"])
+        assert refreshed_acc2 is not None
+        assert refreshed_acc2.account_label is None
+        assert refreshed_acc2.uid_hash is None
+
+        # Frontend multi-account fixes intact.
+        assert "runningAccountIds" in client.get("/static/overview.js").text
+        assert "data-open-account-mgr" in client.get("/static/settings.js").text
+
+        # Run only acc1 via account_ids.
+        run_one = client.post(
+            "/api/runs",
+            json={"provider_ids": ["workbuddy"], "account_ids": [acc1["account_id"]]},
+        )
+        assert run_one.status_code == 200
+        run_id = run_one.json()["run_id"]
+        for _ in range(40):
+            detail = client.get(f"/api/runs/{run_id}").json()
+            if detail["run"]["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert len(detail["records"]) == 1
+        assert detail["records"][0]["account_id"] == acc1["account_id"]
+
+        # Overview summarizes 1 / 2 accounts done today.
+        ov = client.get("/api/overview").json()
+        wb_card = ov["providers"][0]
+        assert wb_card["supports_multi_account"] is True
+        assert wb_card["enabled_account_count"] == 2
+        assert wb_card["done_account_count"] == 1
+        assert len(wb_card["accounts"]) == 2
+        assert wb_card["today_record"]["ok"] is False
+        assert "1/2" in wb_card["today_record"]["message"]
+
+        # History supports account_id filtering.
+        hist_acc2 = client.get(
+            f"/api/history?provider_id=workbuddy&account_id={acc2['account_id']}"
+        ).json()
+        assert hist_acc2["records"] == []
+        hist_acc1 = client.get(
+            f"/api/history?provider_id=workbuddy&account_id={acc1['account_id']}"
+        ).json()
+        assert len(hist_acc1["records"]) == 1
+
+        # Update & delete acc2 (and verify session file is removed).
+        upd = client.put(
+            f"/api/providers/workbuddy/accounts/{acc2['account_id']}",
+            json={"name": "备用号", "enabled": False},
+        )
+        assert upd.status_code == 200
+        assert upd.json()["account"]["name"] == "备用号"
+        assert upd.json()["account"]["enabled"] is False
+
+        assert get_workbuddy_account_state_path(acc2["account_id"]).is_file()
+        # Simulate runner lock busy -> 409 conflict on delete.
+        with acquire_run_lock(tmp_path / "run.lock"):
+            busy_del = client.delete(
+                f"/api/providers/workbuddy/accounts/{acc2['account_id']}"
+            )
+            assert busy_del.status_code == 409
+
+        ok_del = client.delete(
+            f"/api/providers/workbuddy/accounts/{acc2['account_id']}"
+        )
+        assert ok_del.status_code == 200
+        assert not get_workbuddy_account_state_path(acc2["account_id"]).exists()

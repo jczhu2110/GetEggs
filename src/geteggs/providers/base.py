@@ -89,6 +89,7 @@ class BaseProvider(ABC):
     display_name: str
     description: str
     supports_browser_auth: bool = False
+    supports_multi_account: bool = False
     fixed_business_day_start: Optional[str] = None
 
     @abstractmethod

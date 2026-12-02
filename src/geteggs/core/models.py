@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from geteggs.core.config import validate_timezone_name
+from geteggs.core.config import validate_account_id, validate_timezone_name
 
 _HHMM_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
@@ -74,6 +74,8 @@ class DoctorResult(BaseModel):
     auth_file_path: Optional[str] = None
     auth_readable: bool
     account_label: Optional[str] = None
+    account_id: str = ""
+    account_name: str = ""
     token_expires_at: Optional[str] = None
     healthy: bool
     message: str
@@ -88,9 +90,43 @@ class CheckinResult(BaseModel):
     status: CheckinStatus
     message: str
     biz_date: str
+    account_id: str = ""
+    account_name: str = ""
     duration_ms: int = 0
     dry_run: bool = False
     raw_error_type: Optional[str] = None
+
+
+class ProviderAccount(BaseModel):
+    """Persistent multi-account entry belonging to a provider."""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    account_id: str
+    provider_id: str
+    name: str
+    enabled: bool = True
+    sort_order: int = 0
+    account_label: Optional[str] = None
+    uid_hash: Optional[str] = None
+    base_url: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("account_id")
+    @classmethod
+    def _validate_account_id(cls, value: str) -> str:
+        return validate_account_id(value)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned or len(cleaned) > 40:
+            raise ValueError("账号名称不能为空，且长度不能超过 40 个字符。")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("账号名称包含非法控制字符。")
+        return cleaned
 
 
 class RunSummary(BaseModel):
@@ -187,4 +223,6 @@ class LogEvent(BaseModel):
     timestamp: str = Field(default_factory=utc_now_iso)
     level: str = "info"
     provider_id: Optional[str] = None
+    account_id: str = ""
+    account_name: str = ""
     message: str

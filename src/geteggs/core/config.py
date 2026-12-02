@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CUSTOM_CONFIG_ENV = "GETEGGS_ALLOW_CUSTOM_CONFIG"
 MAX_CONFIG_STR_LENGTH = 1024
+ACCOUNT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 PROVIDER_ALLOWED_HOSTS: dict[str, tuple[str, ...]] = {
     "workbuddy": ("codebuddy.cn", "workbuddy.cn", "copilot.tencent.com"),
@@ -222,6 +224,30 @@ def get_qoder_pat_path() -> Path:
 def get_trae_auth_path() -> Path:
     """Return path to the DPAPI-protected Trae CN rotated-token cache."""
     return get_data_dir() / "trae_auth.json"
+
+
+def validate_account_id(account_id: str) -> str:
+    """Validate and normalize an account or provider identifier for safe path use."""
+    cleaned = (account_id or "").strip()
+    if not ACCOUNT_ID_PATTERN.fullmatch(cleaned):
+        raise ValueError(
+            "账号 ID 格式无效，仅支持小写字母、数字、下划线或短横线（1-32 位）。"
+        )
+    return cleaned
+
+
+def get_provider_accounts_dir(provider_id: str) -> Path:
+    """Return the directory storing per-account session files for a provider."""
+    safe_pid = validate_account_id(provider_id)
+    return (get_data_dir() / f"{safe_pid}_accounts").resolve(strict=False)
+
+
+def get_workbuddy_account_state_path(account_id: str) -> Path:
+    """Return path to the DPAPI-protected Playwright storageState for one WorkBuddy account."""
+    safe_aid = validate_account_id(account_id)
+    return (get_provider_accounts_dir("workbuddy") / f"{safe_aid}.json").resolve(
+        strict=False
+    )
 
 
 def get_timezone(tz_name: str = "Asia/Shanghai") -> timezone | ZoneInfo:

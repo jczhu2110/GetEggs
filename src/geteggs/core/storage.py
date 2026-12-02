@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ from geteggs.core.models import (
     CheckinStatus,
     GlobalSettings,
     LogEvent,
+    ProviderAccount,
     ProviderConfig,
     TriggerType,
     utc_now_iso,
@@ -46,6 +48,22 @@ CREATE TABLE IF NOT EXISTS provider_configs (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS provider_accounts (
+    account_id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    account_label TEXT,
+    uid_hash TEXT,
+    base_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider
+    ON provider_accounts(provider_id, sort_order, created_at);
+
 CREATE TABLE IF NOT EXISTS checkin_runs (
     run_id TEXT PRIMARY KEY,
     trigger_type TEXT NOT NULL,
@@ -58,6 +76,8 @@ CREATE TABLE IF NOT EXISTS checkin_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
     provider_id TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
+    account_name TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL,
     biz_date TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -146,6 +166,7 @@ class Storage:
             )
             self._drop_legacy_columns(conn, "provider_configs", ("checkin_credits",))
             self._add_missing_business_day_column(conn)
+            self._add_missing_account_columns(conn)
             self._normalize_fixed_business_day(conn)
 
     @staticmethod
@@ -183,6 +204,28 @@ class Storage:
                 "UPDATE provider_configs SET business_day_start = '10:00' "
                 "WHERE provider_id = 'qoder'"
             )
+
+    @staticmethod
+    def _add_missing_account_columns(conn: sqlite3.Connection) -> None:
+        """Add account_id/account_name columns and index to older checkin_records tables."""
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(checkin_records)")
+        }
+        for col_name in ("account_id", "account_name"):
+            if col_name in columns:
+                continue
+            try:
+                conn.execute(
+                    f"ALTER TABLE checkin_records "
+                    f"ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_provider_account_date "
+            "ON checkin_records(provider_id, account_id, biz_date, id DESC)"
+        )
 
     @staticmethod
     def _drop_legacy_columns(
@@ -289,6 +332,222 @@ class Storage:
             )
         return cfg
 
+    # ---- Provider accounts ----
+
+    @staticmethod
+    def _row_to_account(row: sqlite3.Row) -> ProviderAccount:
+        return ProviderAccount(
+            account_id=row["account_id"],
+            provider_id=row["provider_id"],
+            name=row["name"],
+            enabled=bool(row["enabled"]),
+            sort_order=int(row["sort_order"] or 0),
+            account_label=row["account_label"],
+            uid_hash=row["uid_hash"],
+            base_url=row["base_url"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def list_provider_accounts(
+        self, provider_id: str, *, enabled_only: bool = False
+    ) -> list[ProviderAccount]:
+        clauses = ["provider_id = ?"]
+        params: list[Any] = [provider_id]
+        if enabled_only:
+            clauses.append("enabled = 1")
+        where = " AND ".join(clauses)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM provider_accounts
+                WHERE {where}
+                ORDER BY sort_order ASC, created_at ASC
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_account(row) for row in rows]
+
+    def get_provider_account(
+        self, provider_id: str, account_id: str
+    ) -> Optional[ProviderAccount]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM provider_accounts
+                WHERE provider_id = ? AND account_id = ?
+                """,
+                (provider_id, account_id),
+            ).fetchone()
+        return self._row_to_account(row) if row else None
+
+    def find_provider_account(
+        self, provider_id: str, identifier: str
+    ) -> Optional[ProviderAccount]:
+        cleaned = (identifier or "").strip()
+        if not cleaned:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM provider_accounts
+                WHERE provider_id = ? AND account_id = ?
+                """,
+                (provider_id, cleaned),
+            ).fetchone()
+            if not row:
+                row = conn.execute(
+                    """
+                    SELECT * FROM provider_accounts
+                    WHERE provider_id = ? AND name = ?
+                    ORDER BY sort_order ASC, created_at ASC
+                    LIMIT 1
+                    """,
+                    (provider_id, cleaned),
+                ).fetchone()
+        return self._row_to_account(row) if row else None
+
+    def create_provider_account(
+        self,
+        provider_id: str,
+        name: str,
+        *,
+        enabled: bool = True,
+        base_url: Optional[str] = None,
+        account_label: Optional[str] = None,
+        uid_hash: Optional[str] = None,
+        account_id: Optional[str] = None,
+    ) -> ProviderAccount:
+        now = utc_now_iso()
+        prefix = "wb" if provider_id == "workbuddy" else provider_id[:4]
+        aid = account_id or f"{prefix}_{uuid.uuid4().hex[:8]}"
+        with self._connect() as conn:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM provider_accounts WHERE provider_id = ?",
+                (provider_id,),
+            ).fetchone()
+            next_order = int(max_row["max_order"]) + 1 if max_row else 0
+            account = ProviderAccount(
+                account_id=aid,
+                provider_id=provider_id,
+                name=name,
+                enabled=enabled,
+                sort_order=next_order,
+                account_label=account_label,
+                uid_hash=uid_hash,
+                base_url=base_url,
+                created_at=now,
+                updated_at=now,
+            )
+            dup_name = conn.execute(
+                "SELECT 1 FROM provider_accounts WHERE provider_id = ? AND name = ? LIMIT 1",
+                (account.provider_id, account.name),
+            ).fetchone()
+            if dup_name:
+                raise ValueError(
+                    f"已存在同名账号「{account.name}」，请使用其他名称。"
+                )
+            conn.execute(
+                """
+                INSERT INTO provider_accounts (
+                    account_id, provider_id, name, enabled, sort_order,
+                    account_label, uid_hash, base_url, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    account.account_id,
+                    account.provider_id,
+                    account.name,
+                    int(account.enabled),
+                    account.sort_order,
+                    account.account_label,
+                    account.uid_hash,
+                    account.base_url,
+                    account.created_at,
+                    account.updated_at,
+                ),
+            )
+        return account
+
+    def update_provider_account(
+        self,
+        provider_id: str,
+        account_id: str,
+        **updates: Any,
+    ) -> Optional[ProviderAccount]:
+        current = self.get_provider_account(provider_id, account_id)
+        if not current:
+            return None
+        allowed = {"name", "enabled", "sort_order", "account_label", "uid_hash", "base_url"}
+        filtered = {k: v for k, v in updates.items() if k in allowed}
+        filtered["updated_at"] = utc_now_iso()
+        updated = current.model_copy(update=filtered)
+        updated = ProviderAccount.model_validate(updated.model_dump())
+        with self._connect() as conn:
+            if updated.name != current.name:
+                dup_name = conn.execute(
+                    "SELECT 1 FROM provider_accounts WHERE provider_id = ? AND name = ? AND account_id <> ? LIMIT 1",
+                    (provider_id, updated.name, account_id),
+                ).fetchone()
+                if dup_name:
+                    raise ValueError(
+                        f"已存在同名账号「{updated.name}」，请使用其他名称。"
+                    )
+            conn.execute(
+                """
+                UPDATE provider_accounts
+                SET name = ?, enabled = ?, sort_order = ?,
+                    account_label = ?, uid_hash = ?, base_url = ?, updated_at = ?
+                WHERE provider_id = ? AND account_id = ?
+                """,
+                (
+                    updated.name,
+                    int(updated.enabled),
+                    updated.sort_order,
+                    updated.account_label,
+                    updated.uid_hash,
+                    updated.base_url,
+                    updated.updated_at,
+                    provider_id,
+                    account_id,
+                ),
+            )
+        return updated
+
+    def delete_provider_account(self, provider_id: str, account_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM provider_accounts
+                WHERE provider_id = ? AND account_id = ?
+                """,
+                (provider_id, account_id),
+            )
+        return cur.rowcount > 0
+
+    def get_enabled_account_counts(self, provider_ids: list[str]) -> dict[str, int]:
+        if not provider_ids:
+            return {}
+        placeholders = ",".join("?" for _ in provider_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT provider_id,
+                       COUNT(*) AS total_count,
+                       COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) AS enabled_count
+                FROM provider_accounts
+                WHERE provider_id IN ({placeholders})
+                GROUP BY provider_id
+                """,
+                tuple(provider_ids),
+            ).fetchall()
+        counts: dict[str, int] = {}
+        for row in rows:
+            if int(row["total_count"]) > 0:
+                counts[row["provider_id"]] = int(row["enabled_count"])
+        return counts
+
     # ---- Run & check-in ledger ----
 
     def record_run_start(self, run_id: str, trigger_type: TriggerType) -> None:
@@ -317,14 +576,17 @@ class Storage:
             conn.execute(
                 """
                 INSERT INTO checkin_records (
-                    run_id, provider_id, display_name, biz_date, status,
-                    message, raw_error_type, duration_ms, dry_run, created_at
+                    run_id, provider_id, account_id, account_name, display_name,
+                    biz_date, status, message, raw_error_type, duration_ms,
+                    dry_run, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
                     result.provider_id,
+                    result.account_id or "",
+                    result.account_name or "",
                     result.display_name,
                     result.biz_date,
                     result.status.value,
@@ -337,7 +599,7 @@ class Storage:
             )
 
     def get_today_completed_record(
-        self, provider_id: str, biz_date: str
+        self, provider_id: str, biz_date: str, *, account_id: str = ""
     ) -> Optional[dict[str, Any]]:
         """Return the latest completed non-dry-run record for a business day."""
         with self._connect() as conn:
@@ -345,27 +607,30 @@ class Storage:
                 """
                 SELECT * FROM checkin_records
                 WHERE provider_id = ?
+                  AND account_id = ?
                   AND biz_date = ?
                   AND dry_run = 0
                   AND status IN ('success', 'already_done')
                 ORDER BY id DESC
                 LIMIT 1
                 """,
-                (provider_id, biz_date),
+                (provider_id, account_id, biz_date),
             ).fetchone()
         return dict(row) if row else None
 
-    def count_consecutive_failures(self, provider_id: str) -> int:
+    def count_consecutive_failures(
+        self, provider_id: str, *, account_id: str = ""
+    ) -> int:
         """Count recent consecutive action-required failures for circuit-breaking."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT status FROM checkin_records
-                WHERE provider_id = ? AND dry_run = 0
+                WHERE provider_id = ? AND account_id = ? AND dry_run = 0
                 ORDER BY id DESC
                 LIMIT 10
                 """,
-                (provider_id,),
+                (provider_id, account_id),
             ).fetchall()
         count = 0
         for row in rows:
@@ -376,35 +641,49 @@ class Storage:
                 break
         return count
 
-    def get_latest_record(self, provider_id: str) -> Optional[dict[str, Any]]:
+    def get_latest_record(
+        self, provider_id: str, *, account_id: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        clauses = ["provider_id = ?", "dry_run = 0"]
+        params: list[Any] = [provider_id]
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        where = " AND ".join(clauses)
         with self._connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT * FROM checkin_records
-                WHERE provider_id = ? AND dry_run = 0
+                WHERE {where}
                 ORDER BY id DESC
                 LIMIT 1
                 """,
-                (provider_id,),
+                tuple(params),
             ).fetchone()
         return dict(row) if row else None
 
     def get_today_summary(
-        self, provider_id: str, biz_date: str
+        self, provider_id: str, biz_date: str, *, account_id: Optional[str] = None
     ) -> Optional[dict[str, Any]]:
-        """Aggregate all non-dry-run attempts for one provider on a business day.
+        """Aggregate all non-dry-run attempts for one provider (or account) on a business day.
 
         A later failed retry must not erase an earlier successful check-in.
         """
+        clauses = ["provider_id = ?", "biz_date = ?", "dry_run = 0"]
+        params: list[Any] = [provider_id, biz_date]
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        where = " AND ".join(clauses)
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT status, message, created_at
                 FROM checkin_records
-                WHERE provider_id = ? AND biz_date = ? AND dry_run = 0
+                WHERE {where}
                 ORDER BY id ASC
                 """,
-                (provider_id, biz_date),
+                tuple(params),
             ).fetchall()
 
         if not rows:
@@ -417,7 +696,7 @@ class Storage:
         if completed and latest["status"] not in ("success", "already_done"):
             message = f"今日已完成签到；最近一次重跑异常：{latest['message']}"
 
-        return {
+        summary = {
             "provider_id": provider_id,
             "biz_date": biz_date,
             "status": "success" if "success" in completed else (completed[0] if completed else latest["status"]),
@@ -427,6 +706,9 @@ class Storage:
             "record_count": len(rows),
             "updated_at": latest["created_at"],
         }
+        if account_id is not None:
+            summary["account_id"] = account_id
+        return summary
 
     def get_history(
         self,
@@ -435,12 +717,16 @@ class Storage:
         month: Optional[str] = None,
         offset: int = 0,
         biz_date: Optional[str] = None,
+        account_id: Optional[str] = None,
     ) -> dict[str, Any]:
         base_clauses = ["dry_run = 0"]
         base_params: list[Any] = []
         if provider_id:
             base_clauses.append("provider_id = ?")
             base_params.append(provider_id)
+        if account_id:
+            base_clauses.append("account_id = ?")
+            base_params.append(account_id)
         if month:
             base_clauses.append("biz_date LIKE ?")
             base_params.append(f"{month}%")
@@ -468,9 +754,15 @@ class Storage:
             calendar_rows = conn.execute(
                 f"""
                 SELECT biz_date,
-                       MAX(CASE WHEN status IN ('success', 'already_done') THEN 1 ELSE 0 END) AS ok
-                FROM checkin_records
-                WHERE {base_where}
+                       CASE WHEN MIN(target_ok) = 1 THEN 1 ELSE 0 END AS ok,
+                       CASE WHEN MAX(target_ok) = 1 AND MIN(target_ok) = 0 THEN 1 ELSE 0 END AS partial
+                FROM (
+                    SELECT biz_date, provider_id, account_id,
+                           MAX(CASE WHEN status IN ('success', 'already_done') THEN 1 ELSE 0 END) AS target_ok
+                    FROM checkin_records
+                    WHERE {base_where}
+                    GROUP BY biz_date, provider_id, account_id
+                )
                 GROUP BY biz_date
                 ORDER BY biz_date ASC
                 """,
@@ -559,7 +851,7 @@ class Storage:
                 return None
             records = conn.execute(
                 """
-                SELECT provider_id, display_name, biz_date, status,
+                SELECT provider_id, account_id, account_name, display_name, biz_date, status,
                        message, raw_error_type, duration_ms, dry_run, created_at
                 FROM checkin_records
                 WHERE run_id = ?

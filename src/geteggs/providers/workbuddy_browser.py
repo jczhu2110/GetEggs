@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import time
@@ -18,6 +19,14 @@ LogCallback = Callable[[str, str], None]
 
 DEFAULT_PORTAL_URL = "https://www.codebuddy.cn/profile/usage"
 PORTAL_HOSTS = ("codebuddy.cn", "workbuddy.cn", "copilot.tencent.com")
+
+
+def hash_uid(uid: Optional[str]) -> Optional[str]:
+    """Return a stable SHA-256 digest of a non-empty UID for duplicate detection."""
+    cleaned = (uid or "").strip()
+    if not cleaned:
+        return None
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
 def _is_portal_host(hostname: str) -> bool:
@@ -191,6 +200,8 @@ def parse_storage_state_dict(data: Any) -> Optional[dict[str, Any]]:
                 auth_info.setdefault("access_token", v.strip())
             elif k in ("refreshToken", "refresh_token") and isinstance(v, str) and v.strip():
                 auth_info.setdefault("refresh_token", v.strip())
+            elif k in ("uid", "userId", "user_id") and isinstance(v, str) and v.strip():
+                auth_info.setdefault("uid", v.strip())
             elif isinstance(v, str):
                 scanned = _scan_json_for_auth(v)
                 for sk, sv in scanned.items():

@@ -117,7 +117,9 @@ uv run geteggs ui
 
 ## 3. 首次配置工具
 
-### 3.1 WorkBuddy
+### 3.1 WorkBuddy（支持多账号）
+
+**单账号模式（默认）：**
 
 1. 安装并登录 WorkBuddy 桌面客户端。
 2. 打开 GetEggs 控制台 →「工具与设置」→ WorkBuddy 卡片。
@@ -127,13 +129,24 @@ uv run geteggs ui
    - 或点击「打开客户端」，在客户端内重新登录后再次体检。
    - 桌面端凭证失效但已保存浏览器会话时，执行签到会自动切换到受控浏览器会话重试。
 5. 确认「自动调度」开关处于开启状态。
-6. 可选：在「高级：路径覆盖与执行窗口」中自定义登录态文件、客户端 exe、API Base URL、浏览器会话文件、业务日起始时间、最早执行时间、独立抖动。
+6. 可选：在「高级：路径覆盖与执行窗口」中自定义登录态文件、客户端 exe、API Base URL、浏览器会话文件、多账号间隔（秒）、业务日起始时间、最早执行时间、独立抖动。
 7. 修改后点击「保存配置」。
 
-命令行方式完成浏览器授权：
+**多账号模式（依次签到）：**
+
+1. 在 WorkBuddy 卡片「WorkBuddy 多账号与浏览器授权」中输入账号备注名，点击「+ 添加账号」（若此前已配置单账号浏览器会话，可点击「导入已有会话」一键迁移）。
+2. 点击对应账号右侧的「浏览器授权」，在弹出的 Edge 隔离上下文窗口中登录该账号；每个账号拥有独立的 DPAPI 加密会话文件，互不串号，且一旦启用多账号列表，将**不再读取**本机桌面端 `workbuddy-desktop.info` 或环境变量 Token。
+3. 可按账号开关「启用」状态、重命名或删除账号（删除仅清理该账号会话文件，历史签到流水保留）。
+4. 一键签到、总览卡片「全部签到」及 Windows 定时计划任务会按顺序依次为全部已启用账号执行签到；账号间默认随机等待 **3–8 秒**（可在高级设置「多账号间隔」调整为 `0–60` 秒，`0` 为关闭等待），且定时错峰模式等待期间不持有执行锁。
+
+命令行方式管理多账号与完成浏览器授权：
 
 ```powershell
 uv run geteggs auth workbuddy
+uv run geteggs accounts add 主号 --auth
+uv run geteggs accounts list
+uv run geteggs accounts import-legacy --name 默认账号
+uv run geteggs run -p workbuddy -a 主号
 ```
 
 ### 3.2 Qoder CN
@@ -365,7 +378,8 @@ uv run geteggs notify-test
 | `backups\geteggs-*.db` | 清理前自动备份 |
 | `qoder_pat.json` | Qoder PAT（DPAPI 加密） |
 | `trae_auth.json` | Trae CN 续期后的令牌缓存（DPAPI 加密） |
-| `workbuddy_browser_state.json` | WorkBuddy 浏览器会话（DPAPI 加密） |
+| `workbuddy_browser_state.json` | WorkBuddy 单账号浏览器会话（DPAPI 加密） |
+| `workbuddy_accounts\*.json` | WorkBuddy 多账号隔离浏览器会话（DPAPI 加密） |
 | `ui-state.json` | 当前 Web 服务地址与进程信息 |
 | `ui.lock` | Web 服务单实例锁 |
 | `runner.lock` | 签到执行互斥锁 |
@@ -385,11 +399,15 @@ uv run geteggs notify-test
 | `uv run geteggs status` | 查看今日各工具签到状态与最近记录 |
 | `uv run geteggs run` | 对全部已启用工具执行真实签到 |
 | `uv run geteggs run --dry-run` | 预检，不提交签到 |
-| `uv run geteggs run -p workbuddy` | 只签到指定工具 |
+| `uv run geteggs run -p workbuddy` | 只签到指定工具（若配置了多账号则依次签到全部启用账号） |
+| `uv run geteggs run -p workbuddy -a 主号` | 只签到 WorkBuddy 指定账号（支持 ID 或名称） |
+| `uv run geteggs accounts list` | 查看 WorkBuddy 多账号列表与授权状态 |
+| `uv run geteggs accounts add 主号 --auth` | 新增 WorkBuddy 账号并立即打开 Edge 授权 |
+| `uv run geteggs accounts import-legacy` | 将旧版单账号浏览器会话导入多账号列表 |
 | `uv run geteggs run -p trae` | 只签到 Trae 国内版 |
 | `uv run geteggs doctor -p trae` | 只读检查 Trae CN 客户端与本地登录态 |
 | `uv run geteggs run --scheduled --missed-only --jitter` | 每日定时签到 + 并行错峰抖动（计划任务使用） |
-| `uv run geteggs auth workbuddy` | 打开 Edge 完成 WorkBuddy 浏览器授权 |
+| `uv run geteggs auth workbuddy` | 打开 Edge 完成 WorkBuddy 浏览器授权（支持 `--name` / `--account`） |
 | `uv run geteggs notify-test` | 发送测试系统通知 |
 | `uv run geteggs maintenance --dry-run` | 查看维护信息，不清理 |
 | `uv run geteggs maintenance` | 备份并清理过期数据 |

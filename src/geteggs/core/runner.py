@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import random
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncIterator, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
 from geteggs.core.config import get_lock_path, get_timezone, today_biz_date
 from geteggs.core.lock import RunLockBusyError, acquire_run_lock
@@ -18,6 +19,7 @@ from geteggs.core.models import (
     CheckinStatus,
     GlobalSettings,
     LogEvent,
+    ProviderAccount,
     ProviderConfig,
     RunSummary,
     TriggerType,
@@ -31,6 +33,33 @@ from geteggs.providers.registry import get_provider, list_providers
 
 EventSink = Callable[[LogEvent], None]
 PROVIDER_TIMEOUT_SECONDS = 90.0
+
+
+@dataclass
+class _ExecutionTarget:
+    provider: BaseProvider
+    config: ProviderConfig
+    account: Optional[ProviderAccount] = None
+
+    @property
+    def account_id(self) -> str:
+        return self.account.account_id if self.account else ""
+
+    @property
+    def account_name(self) -> str:
+        return self.account.name if self.account else ""
+
+    @property
+    def display_name(self) -> str:
+        if self.account:
+            return f"{self.provider.display_name} · {self.account.name}"
+        return self.provider.display_name
+
+    @property
+    def dedup_target(self) -> str:
+        if self.account_id:
+            return f"{self.provider.id}:{self.account_id}"
+        return self.provider.id
 
 
 class CheckinRunner:
@@ -68,8 +97,24 @@ class CheckinRunner:
         return max(0, settings.jitter_minutes)
 
     @staticmethod
+    def _resolve_account_interval_seconds(cfg: ProviderConfig) -> float:
+        raw = cfg.extra.get("account_interval_seconds")
+        if raw is None or raw == "":
+            return random.uniform(3.0, 8.0)
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return random.uniform(3.0, 8.0)
+        val = max(0, min(60, val))
+        if val == 0:
+            return 0.0
+        return random.uniform(max(1.0, float(val - 2)), float(val + 3))
+
+    @staticmethod
     def estimate_task_timeout_minutes(
-        settings: GlobalSettings, configs: list[ProviderConfig]
+        settings: GlobalSettings,
+        configs: list[ProviderConfig],
+        account_counts: Optional[dict[str, int]] = None,
     ) -> int:
         """Bound scheduled runtime by the parallel max jitter window plus execution budget."""
         enabled_configs = [cfg for cfg in configs if cfg.enabled]
@@ -80,9 +125,13 @@ class CheckinRunner:
             ),
             default=0,
         )
+        total_units = sum(
+            max(1, account_counts.get(cfg.provider_id, 1)) if account_counts else 1
+            for cfg in enabled_configs
+        )
         # Jitter offsets run on an overlapping timeline rather than summing serially.
-        # Reserve ~2 minutes per enabled provider (90s timeout + overhead) plus buffer.
-        exec_budget = max(5, len(enabled_configs) * 2 + 5)
+        # Reserve ~2 minutes per enabled execution unit (90s timeout + interval + overhead) plus buffer.
+        exec_budget = max(5, total_units * 2 + 5)
         return max(15, min(1440, max_jitter + exec_budget))
 
     def _maybe_run_maintenance(
@@ -134,9 +183,33 @@ class CheckinRunner:
         action_items = [r for r in results if r.status.requires_user_action]
         failed_items = [r for r in results if r.status == CheckinStatus.FAILED]
 
-        # Action-required alerts are deduplicated once per provider/status/day so users aren't spammed.
+        def _target_key(item: CheckinResult) -> str:
+            return (
+                f"{item.provider_id}:{item.account_id}"
+                if item.account_id
+                else item.provider_id
+            )
+
+        def _format_summary_lines(
+            items: list[CheckinResult], suffix: str
+        ) -> list[str]:
+            if len(items) <= 3:
+                return [f"{r.display_name} {suffix}" for r in items]
+            by_provider: dict[str, list[CheckinResult]] = {}
+            for item in items:
+                by_provider.setdefault(item.provider_id, []).append(item)
+            lines: list[str] = []
+            for group in by_provider.values():
+                if len(group) > 1 and all(g.account_id for g in group):
+                    base_name = group[0].display_name.split(" · ", 1)[0]
+                    lines.append(f"{base_name} {len(group)} 个账号{suffix}")
+                else:
+                    lines.extend(f"{r.display_name} {suffix}" for r in group)
+            return lines
+
+        # Action-required alerts are deduplicated once per target/status/day so users aren't spammed.
         for item in action_items:
-            dedup_key = f"alert:{item.provider_id}:{item.status.value}"
+            dedup_key = f"alert:{_target_key(item)}:{item.status.value}"
             if self.storage.was_notified_today(dedup_key, biz_date):
                 continue
             title = f"{item.display_name} 需要手动处理"
@@ -170,11 +243,11 @@ class CheckinRunner:
             )
 
         if success_items:
-            lines = [f"{r.display_name} 签到成功" for r in success_items]
+            lines = _format_summary_lines(success_items, "签到成功")
             # 业务日可能不同于批次日期（例如补领上一周期），纳入去重键避免
             # 吞掉同一天后续新业务日的成功通知。
             provider_key = ",".join(
-                sorted({f"{r.provider_id}@{r.biz_date}" for r in success_items})
+                sorted({f"{_target_key(r)}@{r.biz_date}" for r in success_items})
             )
             _send_once(
                 f"daily_success:{biz_date}:{provider_key}",
@@ -184,7 +257,7 @@ class CheckinRunner:
             )
 
         if failed_items:
-            provider_key = ",".join(sorted({r.provider_id for r in failed_items}))
+            provider_key = ",".join(sorted({_target_key(r) for r in failed_items}))
             _send_once(
                 f"daily_failure:{biz_date}:{provider_key}",
                 "GetEggs 签到异常",
@@ -198,11 +271,12 @@ class CheckinRunner:
             and already_items
             and settings.notify_on_already_done
         ):
-            provider_key = ",".join(sorted({r.provider_id for r in already_items}))
+            lines = _format_summary_lines(already_items, "今日已签")
+            provider_key = ",".join(sorted({_target_key(r) for r in already_items}))
             _send_once(
                 f"daily_already:{biz_date}:{provider_key}",
                 "GetEggs 今日状态",
-                "；".join(f"{r.display_name} 今日已签" for r in already_items),
+                "；".join(lines),
                 "info",
             )
 
@@ -253,104 +327,180 @@ class CheckinRunner:
             and CheckinRunner._is_before_earliest(cfg.earliest_time, settings.timezone)
         )
 
-    async def _execute_provider(
+    def _expand_targets(
         self,
         provider: BaseProvider,
         cfg: ProviderConfig,
+        *,
+        account_ids: Optional[list[str]],
+        emit: Callable[..., None],
+    ) -> list[_ExecutionTarget]:
+        if getattr(provider, "supports_multi_account", False):
+            accounts = self.storage.list_provider_accounts(provider.id)
+            if accounts:
+                if account_ids:
+                    wanted = set(account_ids)
+                    selected = [acc for acc in accounts if acc.account_id in wanted]
+                    return [_ExecutionTarget(provider, cfg, acc) for acc in selected]
+                enabled_accounts = [acc for acc in accounts if acc.enabled]
+                if not enabled_accounts:
+                    emit(
+                        "info",
+                        f"{provider.display_name} 的多账号均已停用，本次跳过。",
+                        provider.id,
+                    )
+                    return []
+                return [_ExecutionTarget(provider, cfg, acc) for acc in enabled_accounts]
+        if account_ids:
+            return []
+        return [_ExecutionTarget(provider, cfg, None)]
+
+    async def _execute_target(
+        self,
+        target: _ExecutionTarget,
         settings: GlobalSettings,
         *,
         actual_run_id: str,
         missed_only: bool,
         dry_run: bool,
-        emit: Callable[[str, str, Optional[str]], None],
-    ) -> CheckinResult:
+        emit: Callable[..., None],
+    ) -> tuple[CheckinResult, bool]:
+        """Execute a single provider/account target; return (result, hit_remote)."""
+        provider = target.provider
+        cfg = target.config
+        account = target.account
         provider_started = time.perf_counter()
         provider_biz_date = provider.business_date(cfg, settings.timezone)
+        msg_prefix = f"[{target.account_name}] " if target.account_name else ""
         try:
             existing = self.storage.get_today_completed_record(
-                provider.id, provider_biz_date
+                provider.id, provider_biz_date, account_id=target.account_id
             )
             if existing and missed_only:
                 emit(
                     "info",
-                    f"{provider.display_name} 本业务日（{provider_biz_date}）已有完成记录，跳过执行。",
+                    f"{target.display_name} 本业务日（{provider_biz_date}）已有完成记录，跳过执行。",
                     provider.id,
+                    target.account_id,
+                    target.account_name,
                 )
-                return CheckinResult(
-                    provider_id=provider.id,
-                    display_name=provider.display_name,
-                    status=CheckinStatus.ALREADY_DONE,
-                    message="本业务日已完成签到（本地账本缓存命中）。",
-                    biz_date=provider_biz_date,
-                    dry_run=dry_run,
+                return (
+                    CheckinResult(
+                        provider_id=provider.id,
+                        display_name=target.display_name,
+                        status=CheckinStatus.ALREADY_DONE,
+                        message="本业务日已完成签到（本地账本缓存命中）。",
+                        biz_date=provider_biz_date,
+                        account_id=target.account_id,
+                        account_name=target.account_name,
+                        dry_run=dry_run,
+                    ),
+                    False,
                 )
 
             emit(
                 "info",
-                f"开始执行 {provider.display_name} 签到...",
+                f"开始执行 {target.display_name} 签到...",
                 provider.id,
+                target.account_id,
+                target.account_name,
             )
 
-            def _provider_log(level: str, msg: str, pid: str = provider.id) -> None:
-                emit(level, msg, pid)
+            def _provider_log(
+                level: str,
+                msg: str,
+                pid: str = provider.id,
+                aid: str = target.account_id,
+                aname: str = target.account_name,
+            ) -> None:
+                emit(level, f"{msg_prefix}{msg}", pid, aid, aname)
+
+            checkin_kwargs: dict[str, Any] = {
+                "dry_run": dry_run,
+                "log": _provider_log,
+            }
+            if account is not None:
+                checkin_kwargs["account"] = account
 
             try:
                 result = await asyncio.wait_for(
-                    provider.checkin(
-                        cfg,
-                        provider_biz_date,
-                        dry_run=dry_run,
-                        log=_provider_log,
-                    ),
+                    provider.checkin(cfg, provider_biz_date, **checkin_kwargs),
                     timeout=self.provider_timeout_seconds,
                 )
             except asyncio.TimeoutError:
                 result = CheckinResult(
                     provider_id=provider.id,
-                    display_name=provider.display_name,
+                    display_name=target.display_name,
                     status=CheckinStatus.FAILED,
                     message=(
-                        f"{provider.display_name} 执行超时"
+                        f"{target.display_name} 执行超时"
                         f"（超过 {self.provider_timeout_seconds:g} 秒），"
                         "已跳过本次签到。"
                     ),
                     biz_date=provider_biz_date,
+                    account_id=target.account_id,
+                    account_name=target.account_name,
                     duration_ms=int((time.perf_counter() - provider_started) * 1000),
                     dry_run=dry_run,
                     raw_error_type="ProviderTimeout",
                 )
+
+            if account is not None and (
+                result.account_id != target.account_id
+                or result.account_name != target.account_name
+                or result.display_name != target.display_name
+            ):
+                result = result.model_copy(
+                    update={
+                        "account_id": target.account_id,
+                        "account_name": target.account_name,
+                        "display_name": target.display_name,
+                    }
+                )
+
             self.storage.save_checkin_result(actual_run_id, result)
 
             lvl = "info" if result.status.is_done_for_today else "warning"
-            emit(lvl, result.message, provider.id)
+            emit(
+                lvl,
+                f"{msg_prefix}{result.message}",
+                provider.id,
+                target.account_id,
+                target.account_name,
+            )
 
             if (
                 not dry_run
                 and result.status.requires_user_action
                 and result.raw_error_type != "ActivityInactive"
             ):
-                streak_fail = self.storage.count_consecutive_failures(provider.id)
+                streak_fail = self.storage.count_consecutive_failures(
+                    provider.id, account_id=target.account_id
+                )
                 if streak_fail >= 2:
                     advice = (
                         "建议检查配置或活动状态。"
                         if result.status == CheckinStatus.UNAVAILABLE
-                        else "建议打开客户端检查登录态。"
+                        else "建议打开客户端或重新授权检查登录态。"
                     )
                     emit(
                         "warning",
-                        f"{provider.display_name} 已连续 {streak_fail} 次需要人工处理，{advice}",
+                        f"{target.display_name} 已连续 {streak_fail} 次需要人工处理，{advice}",
                         provider.id,
+                        target.account_id,
+                        target.account_name,
                     )
-            return result
+            return result, True
         except Exception as exc:  # noqa: BLE001
             duration_ms = int((time.perf_counter() - provider_started) * 1000)
-            display_name = getattr(provider, "display_name", provider.id)
             result = CheckinResult(
                 provider_id=provider.id,
-                display_name=display_name,
+                display_name=target.display_name,
                 status=CheckinStatus.FAILED,
-                message=f"{display_name} 适配器执行异常：{exc}",
+                message=f"{target.display_name} 适配器执行异常：{exc}",
                 biz_date=provider_biz_date,
+                account_id=target.account_id,
+                account_name=target.account_name,
                 duration_ms=duration_ms,
                 dry_run=dry_run,
                 raw_error_type=type(exc).__name__,
@@ -359,13 +509,20 @@ class CheckinRunner:
                 self.storage.save_checkin_result(actual_run_id, result)
             except Exception:  # noqa: BLE001
                 pass
-            emit("error", result.message, provider.id)
-            return result
+            emit(
+                "error",
+                result.message,
+                provider.id,
+                target.account_id,
+                target.account_name,
+            )
+            return result, True
 
     async def run(
         self,
         *,
         provider_ids: Optional[list[str]] = None,
+        account_ids: Optional[list[str]] = None,
         trigger_type: TriggerType = TriggerType.MANUAL_CLI,
         missed_only: bool = False,
         apply_jitter: bool = False,
@@ -389,8 +546,20 @@ class CheckinRunner:
 
         results: list[CheckinResult] = []
 
-        def emit(level: str, message: str, provider_id: Optional[str] = None) -> None:
-            event = LogEvent(level=level, provider_id=provider_id, message=message)
+        def emit(
+            level: str,
+            message: str,
+            provider_id: Optional[str] = None,
+            account_id: str = "",
+            account_name: str = "",
+        ) -> None:
+            event = LogEvent(
+                level=level,
+                provider_id=provider_id,
+                account_id=account_id,
+                account_name=account_name,
+                message=message,
+            )
             try:
                 self.storage.save_log_event(actual_run_id, event)
             except Exception:  # noqa: BLE001
@@ -401,6 +570,7 @@ class CheckinRunner:
         async def _run_batch_inline() -> None:
             self.storage.record_run_start(actual_run_id, trigger_type)
             try:
+                last_remote_provider_id: Optional[str] = None
                 for provider in targets:
                     try:
                         cfg = self.storage.get_provider_config(provider.id)
@@ -423,7 +593,7 @@ class CheckinRunner:
                         emit("error", result.message, provider.id)
                         continue
 
-                    if not cfg.enabled and not provider_ids:
+                    if not cfg.enabled and not provider_ids and not account_ids:
                         emit(
                             "info",
                             f"跳过已禁用的插件 {provider.display_name}。",
@@ -444,16 +614,41 @@ class CheckinRunner:
                         )
                         continue
 
-                    result = await self._execute_provider(
-                        provider,
-                        cfg,
-                        settings,
-                        actual_run_id=actual_run_id,
-                        missed_only=missed_only,
-                        dry_run=dry_run,
-                        emit=emit,
+                    exec_targets = self._expand_targets(
+                        provider, cfg, account_ids=account_ids, emit=emit
                     )
-                    results.append(result)
+                    for target in exec_targets:
+                        if not dry_run and last_remote_provider_id == provider.id:
+                            biz_date = provider.business_date(cfg, settings.timezone)
+                            already_cached = bool(
+                                missed_only
+                                and self.storage.get_today_completed_record(
+                                    provider.id, biz_date, account_id=target.account_id
+                                )
+                            )
+                            if not already_cached:
+                                interval = self._resolve_account_interval_seconds(cfg)
+                                if interval > 0:
+                                    emit(
+                                        "info",
+                                        f"等待 {interval:.1f} 秒后继续执行下一个账号...",
+                                        provider.id,
+                                        target.account_id,
+                                        target.account_name,
+                                    )
+                                    await asyncio.sleep(interval)
+
+                        result, hit_remote = await self._execute_target(
+                            target,
+                            settings,
+                            actual_run_id=actual_run_id,
+                            missed_only=missed_only,
+                            dry_run=dry_run,
+                            emit=emit,
+                        )
+                        results.append(result)
+                        if hit_remote:
+                            last_remote_provider_id = provider.id
 
                 notify_biz_date = today_biz_date(settings.timezone)
                 self._notify_for_results(
@@ -482,7 +677,7 @@ class CheckinRunner:
             # holding runner.lock so manual check-ins and UI actions stay responsive.
             self.storage.record_run_start(actual_run_id, trigger_type)
             try:
-                scheduled_items: list[tuple[int, int, BaseProvider]] = []
+                scheduled_items: list[tuple[float, int, int, _ExecutionTarget, float]] = []
                 for idx, provider in enumerate(targets):
                     try:
                         cfg = self.storage.get_provider_config(provider.id)
@@ -508,7 +703,7 @@ class CheckinRunner:
                         emit("error", result.message, provider.id)
                         continue
 
-                    if not cfg.enabled and not provider_ids:
+                    if not cfg.enabled and not provider_ids and not account_ids:
                         emit(
                             "info",
                             f"跳过已禁用的插件 {provider.display_name}。",
@@ -529,51 +724,93 @@ class CheckinRunner:
                         )
                         continue
 
-                    existing = self.storage.get_today_completed_record(
-                        provider.id, provider_biz_date
+                    exec_targets = self._expand_targets(
+                        provider, cfg, account_ids=account_ids, emit=emit
                     )
-                    if existing and missed_only:
-                        emit(
-                            "info",
-                            f"{provider.display_name} 本业务日（{provider_biz_date}）已有完成记录，跳过执行。",
+                    pending_targets: list[_ExecutionTarget] = []
+                    for target in exec_targets:
+                        existing = self.storage.get_today_completed_record(
                             provider.id,
+                            provider_biz_date,
+                            account_id=target.account_id,
                         )
-                        results.append(
-                            CheckinResult(
-                                provider_id=provider.id,
-                                display_name=provider.display_name,
-                                status=CheckinStatus.ALREADY_DONE,
-                                message="本业务日已完成签到（本地账本缓存命中）。",
-                                biz_date=provider_biz_date,
-                                dry_run=False,
+                        if existing and missed_only:
+                            emit(
+                                "info",
+                                f"{target.display_name} 本业务日（{provider_biz_date}）已有完成记录，跳过执行。",
+                                provider.id,
+                                target.account_id,
+                                target.account_name,
                             )
-                        )
+                            results.append(
+                                CheckinResult(
+                                    provider_id=provider.id,
+                                    display_name=target.display_name,
+                                    status=CheckinStatus.ALREADY_DONE,
+                                    message="本业务日已完成签到（本地账本缓存命中）。",
+                                    biz_date=provider_biz_date,
+                                    account_id=target.account_id,
+                                    account_name=target.account_name,
+                                    dry_run=False,
+                                )
+                            )
+                            continue
+                        pending_targets.append(target)
+
+                    if not pending_targets:
                         continue
 
                     jitter_minutes = self._effective_jitter_minutes(cfg, settings)
-                    offset_sec = (
+                    base_offset_sec = float(
                         random.randint(0, jitter_minutes * 60)
                         if jitter_minutes > 0
                         else 0
                     )
-                    scheduled_items.append((offset_sec, idx, provider))
+                    for acc_idx, target in enumerate(pending_targets):
+                        gap_sec = (
+                            self._resolve_account_interval_seconds(cfg)
+                            if acc_idx > 0
+                            else 0.0
+                        )
+                        scheduled_items.append(
+                            (base_offset_sec, idx, acc_idx, target, gap_sec)
+                        )
 
-                scheduled_items.sort(key=lambda item: (item[0], item[1]))
-                for offset_sec, _idx, provider in scheduled_items:
-                    if offset_sec > 0:
+                scheduled_items.sort(key=lambda item: (item[0], item[1], item[2]))
+                for offset_sec, _idx, acc_idx, target, _gap_sec in scheduled_items:
+                    if offset_sec > 0 and acc_idx == 0:
                         emit(
                             "info",
-                            f"{provider.display_name} 计划错峰等待 {offset_sec} 秒（等待期间不阻塞手动签到）...",
-                            provider.id,
+                            f"{target.display_name} 计划错峰等待 {int(round(offset_sec))} 秒（等待期间不阻塞手动签到）...",
+                            target.provider.id,
+                            target.account_id,
+                            target.account_name,
                         )
 
                 schedule_origin = time.monotonic()
                 lock_wait = self.provider_timeout_seconds + 5.0
-                for offset_sec, _idx, provider in scheduled_items:
-                    remaining = offset_sec - (time.monotonic() - schedule_origin)
-                    if remaining > 0:
-                        await asyncio.sleep(remaining)
+                last_remote_finish: dict[str, float] = {}
+                for offset_sec, _idx, _acc_idx, target, gap_sec in scheduled_items:
+                    now_mono = time.monotonic()
+                    remaining = offset_sec - (now_mono - schedule_origin)
+                    gap_remaining = 0.0
+                    if gap_sec > 0 and target.provider.id in last_remote_finish:
+                        gap_remaining = (
+                            last_remote_finish[target.provider.id] + gap_sec
+                        ) - now_mono
+                    wait_sec = max(remaining, gap_remaining)
+                    if wait_sec > 0:
+                        if gap_remaining > max(0.0, remaining):
+                            emit(
+                                "info",
+                                f"等待 {wait_sec:.1f} 秒后继续执行下一个账号（等待期间不阻塞手动签到）...",
+                                target.provider.id,
+                                target.account_id,
+                                target.account_name,
+                            )
+                        await asyncio.sleep(wait_sec)
 
+                    provider = target.provider
                     try:
                         async with self._acquire_run_lock_async(
                             wait_timeout=lock_wait
@@ -582,16 +819,39 @@ class CheckinRunner:
                                 settings, exclude_run_id=actual_run_id
                             )
                             cfg = self.storage.get_provider_config(provider.id)
-                            if not cfg.enabled and not provider_ids:
+                            if not cfg.enabled and not provider_ids and not account_ids:
                                 emit(
                                     "info",
-                                    f"等待期间插件 {provider.display_name} 已被禁用，跳过执行。",
+                                    f"等待期间插件 {target.display_name} 已被禁用，跳过执行。",
                                     provider.id,
+                                    target.account_id,
+                                    target.account_name,
                                 )
                                 continue
-                            result = await self._execute_provider(
-                                provider,
-                                cfg,
+                            effective_target = _ExecutionTarget(
+                                provider, cfg, target.account
+                            )
+                            if target.account is not None:
+                                fresh_acc = self.storage.get_provider_account(
+                                    provider.id, target.account.account_id
+                                )
+                                if fresh_acc is None or (
+                                    not fresh_acc.enabled and not account_ids
+                                ):
+                                    emit(
+                                        "info",
+                                        f"等待期间账号 {target.display_name} 已停用或删除，跳过执行。",
+                                        provider.id,
+                                        target.account_id,
+                                        target.account_name,
+                                    )
+                                    continue
+                                effective_target = _ExecutionTarget(
+                                    provider, cfg, fresh_acc
+                                )
+
+                            result, hit_remote = await self._execute_target(
+                                effective_target,
                                 settings,
                                 actual_run_id=actual_run_id,
                                 missed_only=missed_only,
@@ -599,15 +859,18 @@ class CheckinRunner:
                                 emit=emit,
                             )
                             results.append(result)
+                            if hit_remote:
+                                last_remote_finish[provider.id] = time.monotonic()
                     except RunLockBusyError as exc:
-                        display_name = getattr(provider, "display_name", provider.id)
                         fallback_date = today_biz_date(settings.timezone)
                         result = CheckinResult(
                             provider_id=provider.id,
-                            display_name=display_name,
+                            display_name=target.display_name,
                             status=CheckinStatus.FAILED,
-                            message=f"{display_name} 等待执行锁超时：{exc}",
+                            message=f"{target.display_name} 等待执行锁超时：{exc}",
                             biz_date=fallback_date,
+                            account_id=target.account_id,
+                            account_name=target.account_name,
                             dry_run=False,
                             raw_error_type="RunLockBusyError",
                         )
@@ -616,7 +879,13 @@ class CheckinRunner:
                         except Exception:  # noqa: BLE001
                             pass
                         results.append(result)
-                        emit("warning", result.message, provider.id)
+                        emit(
+                            "warning",
+                            result.message,
+                            provider.id,
+                            target.account_id,
+                            target.account_name,
+                        )
 
                 notify_biz_date = today_biz_date(settings.timezone)
                 self._notify_for_results(
