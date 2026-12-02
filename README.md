@@ -18,9 +18,27 @@ Local-First 的 AI Agent 工具每日自动签到助手（Python 核心引擎 + 
 - **通知渠道**：Windows 10/11 原生系统弹窗（`winotify` + PowerShell WinRT 回退），并记录通知审计。
 - **本地 Web 控制台**：浅色现代简约界面（FastAPI + 零外部 CDN 静态页），支持多工具勾选与批量签到/预检、总览看板、SSE 实时日志、打卡日历、运行批次/通知历史。
 - **工具级配置**：自动调度开关、业务日起始时间、最早可执行时间、独立抖动、凭据与路径覆盖。
-- **Windows 计划任务**：Web 或 CLI 一键安装/卸载；非管理员运行时自动请求 UAC 提权；仅按每日计划时间静默触发，抖动等待期间不阻塞手动签到，执行时限按最大抖动窗口自动计算。
+- **Windows 计划任务**：Web 或 CLI 一键安装/卸载；非管理员运行时自动请求 UAC 提权；注册每日定时触发器并启用系统级错过补跑（`-StartWhenAvailable`），抖动等待期间不阻塞手动签到，执行时限按最大抖动窗口及已启用账号数自动计算。
 - **无终端启动**：双击 `GetEggs.lnk` 后台启动并打开浏览器，先显示启动加载页，服务就绪后自动跳转；重复启动不会产生第二个实例。
 - **安全**：仅监听 `127.0.0.1`，一次性启动令牌 + HttpOnly 会话 Cookie；PAT 与浏览器会话使用 Windows DPAPI 加密，不写入数据库或日志。
+
+---
+
+## 界面预览
+
+> 以下截图均采集自隔离本地环境下的脱敏演示数据。
+
+### 总览看板（多工具进度与 WorkBuddy 多账号状态）
+
+![GetEggs 总览看板](docs/images/overview.png)
+
+### 设置页（WorkBuddy 多账号隔离管理与环境体检）
+
+![WorkBuddy 多账号与环境体检](docs/images/settings-workbuddy-accounts.png)
+
+### 历史账本（打卡日历、签到流水与执行批次详情）
+
+![GetEggs 历史账本与执行详情](docs/images/history.png)
 
 ---
 
@@ -48,9 +66,12 @@ uv sync --extra dev
    uv run geteggs doctor
    ```
 
-2. **首次 WorkBuddy 受控浏览器授权**（桌面端启用 `$wbEncrypted` 加密时需要）：
+2. **首次 WorkBuddy 受控浏览器授权与多账号配置**（单账号桌面端启用 `$wbEncrypted` 加密，或需管理多个 WorkBuddy 账号时）：
    ```powershell
    uv run geteggs auth workbuddy
+   # 如需开启多账号隔离与依次签到：
+   uv run geteggs accounts add 主号 --auth
+   uv run geteggs accounts list
    ```
 
 3. **打开本地 Web 控制台**（推荐直接双击 `GetEggs.lnk`）：
@@ -64,7 +85,7 @@ uv sync --extra dev
 
 4. **配置工具**：
    - WorkBuddy：确认登录态正常并开启「自动调度」；
-   - Qoder：在「工具与设置」→ Qoder 卡片粘贴 PAT 并保存，再开启「自动调度」（Qoder 默认停用）；
+   - Qoder：在「设置」页 → Qoder 卡片粘贴 PAT 并保存，再开启「自动调度」（Qoder 默认停用）；
    - Trae 国内版：安装并登录 Trae CN 客户端，在 Trae 卡片点击「立即体检」确认本地登录态，再开启「自动调度」（Trae 默认停用）。
 
 5. **预检与正式签到**：
@@ -82,8 +103,8 @@ uv sync --extra dev
    ```powershell
    uv run geteggs schedule install --time 10:15
    ```
-   也可在 Web 控制台「工具与设置」页一键安装或卸载；如当前非管理员，会请求一次 UAC 授权。
-   计划任务仅按每日预定时间静默触发（不包含开机/登录自动补跑，也不在错过计划时间后开机自动补跑）；当天已手动签到的工具会自动命中本地账本跳过。
+   也可在 Web 控制台「设置」页一键安装或卸载；如当前非管理员，会请求一次 UAC 授权。
+   计划任务仅注册每日定时触发器（不包含每次开机/登录自动运行），并开启系统级错过补跑（`-StartWhenAvailable`）：若到达计划时间时电脑处于关机或休眠状态，恢复可用并登录后会尽快自动补跑一次；当天已手动签到的工具或账号会自动命中本地账本跳过。
    默认 `10:15` 位于 Qoder 的 10:00 业务日重置之后；若把计划时间改到 10:00 之前，Qoder 会按上一个业务日判断。
 
 更完整的界面说明与操作流程见 [USER_GUIDE.md](USER_GUIDE.md)。
